@@ -1,0 +1,1816 @@
+#include "core/error.hpp"
+#include "core/file.hpp"
+#include "core/path.hpp"
+#include "core/space.hpp"
+#include "core/types.hpp"
+#include "document/session.hpp"
+#include "viewer/content.hpp"
+#include "viewer/format.hpp"
+#include "viewer/text.hpp"
+
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <limits>
+#include <string>
+#include <vector>
+
+namespace core = h5b::core;
+namespace viewer = h5b::viewer;
+namespace doc = h5b::doc;
+
+namespace {
+
+int g_checks = 0;
+int g_failures = 0;
+
+void check(bool condition, const std::string &expression, const char *file, int line) {
+    ++g_checks;
+    if (!condition) {
+        ++g_failures;
+        std::cerr << "FAIL " << file << ":" << line << ": " << expression << "\n";
+    }
+}
+
+#define CHECK(cond) check((cond), #cond, __FILE__, __LINE__)
+#define CHECK_MSG(cond, msg) check((cond), (msg), __FILE__, __LINE__)
+
+void check_text(const std::string &actual, const std::string &expected, const std::string &what,
+                const char *file, int line) {
+    ++g_checks;
+    if (actual != expected) {
+        ++g_failures;
+        std::cerr << "FAIL " << file << ":" << line << ": " << what << "\n  expected: ["
+                  << expected << "]\n  actual:   [" << actual << "]\n";
+    }
+}
+
+void check_i64(int64_t actual, int64_t expected, const std::string &what, const char *file,
+               int line) {
+    ++g_checks;
+    if (actual != expected) {
+        ++g_failures;
+        std::cerr << "FAIL " << file << ":" << line << ": " << what << " expected " << expected
+                  << " actual " << actual << "\n";
+    }
+}
+
+void check_u64(uint64_t actual, uint64_t expected, const std::string &what, const char *file,
+               int line) {
+    ++g_checks;
+    if (actual != expected) {
+        ++g_failures;
+        std::cerr << "FAIL " << file << ":" << line << ": " << what << " expected " << expected
+                  << " actual " << actual << "\n";
+    }
+}
+
+void check_double(double actual, double expected, const std::string &what, const char *file,
+                  int line) {
+    ++g_checks;
+    if (!(actual == expected) && !(std::isnan(actual) && std::isnan(expected))) {
+        ++g_failures;
+        std::cerr << "FAIL " << file << ":" << line << ": " << what << " expected " << expected
+                  << " actual " << actual << "\n";
+    }
+}
+
+#define CHECK_TEXT(actual, expected) check_text((actual), (expected), #actual, __FILE__, __LINE__)
+#define CHECK_I64(actual, expected) check_i64((actual), (expected), #actual, __FILE__, __LINE__)
+#define CHECK_U64(actual, expected) check_u64((actual), (expected), #actual, __FILE__, __LINE__)
+#define CHECK_DOUBLE(actual, expected) \
+    check_double((actual), (expected), #actual, __FILE__, __LINE__)
+
+std::string sample_path(const std::string &name) { return "tests/samples/" + name; }
+
+core::File open_sample(const std::string &name) {
+    auto result = core::File::open_readonly(sample_path(name));
+    CHECK_MSG(result.ok(), "cannot open sample " + name + ": " + result.error());
+    if (!result.ok()) std::abort();
+    return result.take();
+}
+
+const core::ObjectEntry *find_entry(const core::GroupListing &listing, const std::string &name) {
+    for (const auto &entry : listing.entries) {
+        if (entry.name == name) return &entry;
+    }
+    return nullptr;
+}
+
+core::DataRead read_dataset(const core::File &file, const std::string &path,
+                            const core::DataSelection &selection, const core::ReadLimits &limits) {
+    auto result = file.read_dataset(path, selection, limits);
+    CHECK_MSG(result.ok(), "read_dataset " + path + " failed: " + result.error());
+    if (!result.ok()) return {};
+    return result.take();
+}
+
+std::string read_whole_file(const std::string &path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return {};
+    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+
+void test_files_remain_readonly(
+    const std::vector<std::pair<std::string, std::string>> &snapshots) {
+    for (const auto &item : snapshots) {
+        const std::string after = read_whole_file(item.first);
+        CHECK_MSG(!after.empty(), "sample became empty or unreadable: " + item.first);
+        CHECK_MSG(after == item.second,
+                  "sample file bytes changed during read-only browsing: " + item.first);
+    }
+}
+
+void test_paths() {
+    using namespace h5b::core;
+    CHECK(is_hdf5_absolute_path("/"));
+    CHECK(!is_hdf5_absolute_path("a/b"));
+    CHECK(!is_hdf5_absolute_path(""));
+    CHECK_TEXT(normalize_hdf5_path("/"), "/");
+    CHECK_TEXT(normalize_hdf5_path("//a//b/"), "/a/b");
+    CHECK_TEXT(normalize_hdf5_path("/a/./b"), "/a/b");
+    CHECK_TEXT(normalize_hdf5_path("a/b"), "");
+    CHECK_TEXT(hdf5_parent_path("/a/b/c"), "/a/b");
+    CHECK_TEXT(hdf5_parent_path("/a"), "/");
+    CHECK_TEXT(hdf5_parent_path("/"), "");
+    CHECK_TEXT(hdf5_basename("/a/b"), "b");
+    CHECK_TEXT(hdf5_basename("/"), "/");
+    CHECK_TEXT(join_hdf5_path("/", "a"), "/a");
+    CHECK_TEXT(join_hdf5_path("/a/", "b"), "/a/b");
+    CHECK_TEXT(resolve_soft_target_path("/a/b", "c"), "/a/b/c");
+    CHECK_TEXT(resolve_soft_target_path("/a/b", "/x/y"), "/x/y");
+    CHECK_TEXT(resolve_soft_target_path("/", "root_child"), "/root_child");
+}
+
+void test_text_and_format() {
+    using namespace h5b::viewer;
+    CHECK(utf8_is_valid("中文 abc"));
+    CHECK(!utf8_is_valid("\xFF\xFE"));
+    CHECK(!utf8_is_valid("\xC0\xAF")); // overlong
+    CHECK(!utf8_is_valid("\xED\xA0\x80")); // surrogate
+    CHECK(utf8_codepoint_count("中文ab") == 4);
+    {
+        const auto truncated = utf8_truncate_codepoints("中文测试", 3);
+        CHECK_TEXT(truncated.text, "中文测");
+        CHECK(truncated.truncated);
+        CHECK(utf8_is_valid(truncated.text));
+    }
+    {
+        bool invalid = false;
+        const std::string display = sanitize_display_text(std::string("a\0b\xFF", 4), &invalid);
+        CHECK(invalid);
+        CHECK(display.find("\\0") != std::string::npos);
+        CHECK(display.find("\\xFF") != std::string::npos);
+        CHECK(utf8_is_valid(display));
+    }
+    {
+        const auto json = format_json("{\"a\":1.50,\"b\":[true,null,\"x\\u4e2d\"],\"n\":1234567890123456789}");
+        CHECK(json.ok);
+        CHECK(json.formatted.find("1.50") != std::string::npos);
+        CHECK(json.formatted.find("1234567890123456789") != std::string::npos);
+        CHECK(json.formatted.find("\"x\\u4e2d\"") != std::string::npos);
+        CHECK(json.formatted.find('\n') != std::string::npos);
+        CHECK(format_json("{\"a\":}").ok == false);
+        CHECK(format_json("[1, 2,]").ok == false);
+        CHECK(format_json("01").ok == false);
+        CHECK(format_json("\"bad\x01\"").ok == false);
+        CHECK(format_json("true").ok);
+        CHECK(format_json(" [ ] ").ok);
+    }
+
+    CHECK_TEXT(format_int64(std::numeric_limits<int64_t>::min()), "-9223372036854775808");
+    CHECK_TEXT(format_uint64(std::numeric_limits<uint64_t>::max()), "18446744073709551615");
+    CHECK_TEXT(format_float64_roundtrip(0.1), "0.1");
+    CHECK_TEXT(format_float64_roundtrip(std::numeric_limits<double>::quiet_NaN()), "NaN");
+    CHECK_TEXT(format_float64_roundtrip(std::numeric_limits<double>::infinity()), "Inf");
+    CHECK_TEXT(format_float64_roundtrip(-std::numeric_limits<double>::infinity()), "-Inf");
+    CHECK_TEXT(format_float64_roundtrip(-0.0), "-0");
+    CHECK_TEXT(format_float32_roundtrip(1.5f), "1.5");
+    CHECK_TEXT(format_float64_compact(123.456789), "123.457");
+    CHECK_TEXT(format_count(1234567), "1,234,567");
+    CHECK_TEXT(format_count(1234), "1,234");
+    CHECK_TEXT(format_byte_size(512), "512 B");
+    CHECK_TEXT(format_byte_size(16960), "16.6 KiB");
+}
+
+void test_open_errors() {
+    {
+        auto r = core::File::open_readonly(sample_path("does_not_exist.h5"));
+        CHECK(!r.ok());
+        CHECK(r.error().find("不存在") != std::string::npos);
+    }
+    const std::string non_hdf5 = "/tmp/h5b_test_not_hdf5.txt";
+    {
+        std::ofstream out(non_hdf5, std::ios::binary);
+        out << "this is not an hdf5 file";
+    }
+    {
+        auto r = core::File::open_readonly(non_hdf5);
+        CHECK(!r.ok());
+        CHECK(!r.error().empty());
+    }
+    {
+        auto r = core::File::open_readonly("/tmp");
+        CHECK(!r.ok());
+    }
+    // Any extension is accepted as long as the container is HDF5.
+    const std::string custom = "/tmp/h5b_test_custom.rest";
+    std::filesystem::copy_file(sample_path("basic.h5"), custom,
+                               std::filesystem::copy_options::overwrite_existing);
+    {
+        auto r = core::File::open_readonly(custom);
+        CHECK(r.ok());
+        if (r.ok()) {
+            core::File file = r.take();
+            auto listing = file.list_group("/");
+            CHECK(listing.ok());
+        }
+    }
+    std::error_code ec;
+    std::filesystem::remove(custom, ec);
+}
+
+void test_basic_file() {
+    using namespace h5b::core;
+    File file = open_sample("basic.h5");
+    CHECK(file.file_size_known());
+    CHECK(file.file_size() > 0);
+    CHECK(file.path().find("basic.h5") != std::string::npos);
+
+    auto listing_result = file.list_group("/");
+    CHECK(listing_result.ok());
+    if (!listing_result.ok()) return;
+    const GroupListing root = listing_result.take();
+    CHECK_TEXT(root.path, "/");
+    CHECK_U64(root.num_attrs, 4);
+    CHECK_U64(root.entries.size(), 6);
+    CHECK(find_entry(root, "metadata") != nullptr);
+    CHECK(find_entry(root, "metadata")->kind == ObjectKind::Group);
+
+    auto attrs_result = file.list_attributes("/");
+    CHECK(attrs_result.ok());
+    if (attrs_result.ok()) {
+        const AttributeList &attrs = attrs_result.value();
+        CHECK_U64(attrs.attributes.size(), 4);
+        const auto &version = attrs.attributes[0];
+        CHECK_TEXT(version.name, "scale");
+        CHECK(version.type.type_class == TypeClass::Float);
+        CHECK(version.space.is_scalar());
+        CHECK(version.logical_size_known);
+        CHECK_U64(version.logical_size_bytes, 8);
+    }
+
+    // Attribute value reads.
+    {
+        ReadLimits limits;
+        limits.max_elements = 1;
+        auto r = file.read_attribute("/", "version", limits);
+        CHECK(r.ok());
+        if (r.ok()) {
+            CHECK(r.value().state == ReadState::Success);
+            CHECK(r.value().data.kind == ValueKind::Int64);
+            CHECK_I64(r.value().data.i64[0], 2);
+        }
+    }
+    {
+        ReadLimits preview_limits;
+        preview_limits.max_elements = 8;
+        preview_limits.max_bytes = 64 * 1024;
+        auto r = file.read_attribute("/", "title", preview_limits);
+        CHECK(r.ok());
+        if (r.ok()) CHECK(r.value().state == ReadState::NeedsExplicit);
+        preview_limits.allow_unbounded_vlen = true;
+        auto r2 = file.read_attribute("/", "title", preview_limits);
+        CHECK(r2.ok());
+        if (r2.ok()) {
+            CHECK(r2.value().state == ReadState::Success);
+            CHECK_TEXT(r2.value().data.strings[0], "HDF5 示例数据");
+        }
+    }
+    {
+        ReadLimits limits;
+        limits.max_elements = 8;
+        limits.max_bytes = 64 * 1024;
+        limits.allow_unbounded_vlen = true;
+        auto r = file.read_attribute("/", "tags", limits);
+        CHECK(r.ok());
+        if (r.ok()) {
+            CHECK(r.value().state == ReadState::Success);
+            CHECK_U64(r.value().data.strings.size(), 3);
+            CHECK_TEXT(r.value().data.strings[1], "测试");
+        }
+    }
+
+    // Scalar string dataset.
+    {
+        const DataRead read = read_dataset(file, "/metadata/name", {}, ReadLimits{});
+        CHECK(read.state == ReadState::Success);
+        CHECK(read.scalar_space);
+        CHECK(read.data.kind == ValueKind::String);
+        CHECK_TEXT(read.data.strings[0], "示例工程");
+    }
+    // Scalar float and parents.
+    {
+        const DataRead read = read_dataset(file, "/metadata/rate", {}, ReadLimits{});
+        CHECK(read.state == ReadState::Success);
+        CHECK_DOUBLE(read.data.f64[0], 50.0);
+    }
+    {
+        auto deep = file.describe("/nested/deep/value");
+        CHECK(deep.ok());
+        if (deep.ok()) {
+            CHECK(deep.value().kind == ObjectKind::Dataset);
+            CHECK(deep.value().dataset->space.is_scalar());
+            CHECK(deep.value().dataset->type.type_class == TypeClass::Integer);
+        }
+        const DataRead read = read_dataset(file, "/nested/deep/value", {}, ReadLimits{});
+        CHECK(read.state == ReadState::Success);
+        CHECK_I64(read.data.i64[0], -42);
+    }
+    // Same name in different paths keeps independent values.
+    {
+        const DataRead a = read_dataset(file, "/same_a/x", {}, ReadLimits{});
+        const DataRead b = read_dataset(file, "/same_b/x", {}, ReadLimits{});
+        CHECK_I64(a.data.i64[0], 11);
+        CHECK_I64(b.data.i64[0], 22);
+    }
+    // String array dataset.
+    {
+        auto desc = file.describe("/data/channels");
+        CHECK(desc.ok());
+        if (desc.ok()) {
+            DataSelection selection = full_selection(desc.value().dataset->space);
+            const DataRead read = read_dataset(file, "/data/channels", selection, ReadLimits{});
+            CHECK(read.state == ReadState::Success);
+            CHECK_U64(read.data.strings.size(), 3);
+            CHECK_TEXT(read.data.strings[0], "A");
+            CHECK_TEXT(read.data.strings[1], "中文");
+            CHECK_TEXT(read.data.strings[2], "");
+        }
+    }
+    // Empty group exists and lists empty.
+    {
+        auto empty = file.list_group("/empty_group");
+        CHECK(empty.ok());
+        if (empty.ok()) CHECK(empty.value().entries.empty());
+        auto elem_empty = file.list_group("/empty_group/missing");
+        CHECK(!elem_empty.ok());
+    }
+    // describe a missing path fails with a readable error.
+    {
+        auto r = file.describe("/metadata/missing");
+        CHECK(!r.ok());
+        CHECK(!r.error().empty());
+    }
+}
+
+void test_types_file() {
+    using namespace h5b::core;
+    File file = open_sample("types.h5");
+    auto listing_result = file.list_group("/");
+    CHECK(listing_result.ok());
+    if (!listing_result.ok()) return;
+    const GroupListing &listing = listing_result.value();
+
+    auto scalar_i64 = [&](const std::string &path, int64_t expected) {
+        const DataRead read = read_dataset(file, path, {}, ReadLimits{});
+        CHECK_MSG(read.state == ReadState::Success, path + ": " + read.message);
+        CHECK(read.data.kind == ValueKind::Int64);
+        if (!read.data.i64.empty()) CHECK_I64(read.data.i64[0], expected);
+    };
+    auto scalar_u64 = [&](const std::string &path, uint64_t expected) {
+        const DataRead read = read_dataset(file, path, {}, ReadLimits{});
+        CHECK_MSG(read.state == ReadState::Success, path + ": " + read.message);
+        CHECK(read.data.kind == ValueKind::UInt64);
+        if (!read.data.u64.empty()) CHECK_U64(read.data.u64[0], expected);
+    };
+
+    scalar_i64("/int8_scalar", -128);
+    scalar_u64("/uint8_scalar", 255);
+    scalar_i64("/int16_scalar", -32768);
+    scalar_u64("/uint16_scalar", 65535);
+    scalar_i64("/int32_scalar", -2147483648LL);
+    scalar_u64("/uint32_scalar", 4294967295ULL);
+    scalar_i64("/int64_min", std::numeric_limits<int64_t>::min());
+    scalar_i64("/int64_max", std::numeric_limits<int64_t>::max());
+    scalar_u64("/uint64_max", std::numeric_limits<uint64_t>::max());
+    scalar_i64("/int64_negative", -9007199254740993LL);
+
+    {
+        const DataRead read = read_dataset(file, "/float32_scalar", {}, ReadLimits{});
+        CHECK(read.state == ReadState::Success);
+        CHECK(read.data.kind == ValueKind::Float32);
+        CHECK_DOUBLE(read.data.f32[0], 1.5);
+        CHECK_TEXT(viewer::format_float32_roundtrip(read.data.f32[0]), "1.5");
+    }
+    {
+        const DataRead read = read_dataset(file, "/float64_scalar", {}, ReadLimits{});
+        CHECK(read.state == ReadState::Success);
+        CHECK(read.data.kind == ValueKind::Float64);
+        CHECK_DOUBLE(read.data.f64[0], -0.1);
+        CHECK_TEXT(viewer::format_float64_roundtrip(read.data.f64[0]), "-0.1");
+    }
+    {
+        const DataRead nan = read_dataset(file, "/float64_nan", {}, ReadLimits{});
+        CHECK(std::isnan(nan.data.f64[0]));
+        CHECK_TEXT(viewer::format_float64_roundtrip(nan.data.f64[0]), "NaN");
+        const DataRead pinf = read_dataset(file, "/float64_posinf", {}, ReadLimits{});
+        CHECK(std::isinf(pinf.data.f64[0]) && pinf.data.f64[0] > 0);
+        CHECK_TEXT(viewer::format_float64_roundtrip(pinf.data.f64[0]), "Inf");
+        const DataRead ninf = read_dataset(file, "/float64_neginf", {}, ReadLimits{});
+        CHECK(std::isinf(ninf.data.f64[0]) && ninf.data.f64[0] < 0);
+        CHECK_TEXT(viewer::format_float64_roundtrip(ninf.data.f64[0]), "-Inf");
+        const DataRead fninf = read_dataset(file, "/float32_neginf", {}, ReadLimits{});
+        CHECK(std::isinf(fninf.data.f32[0]) && fninf.data.f32[0] < 0);
+        const DataRead negzero = read_dataset(file, "/float64_negzero", {}, ReadLimits{});
+        CHECK(negzero.data.f64[0] == 0.0 && std::signbit(negzero.data.f64[0]));
+        CHECK_TEXT(viewer::format_float64_roundtrip(negzero.data.f64[0]), "-0");
+    }
+
+    // Big-endian storage converted by HDF5 to native values.
+    {
+        auto desc = file.describe("/be_int32");
+        const DataRead read = read_dataset(file, "/be_int32", full_selection(desc.value().dataset->space),
+                                           ReadLimits{});
+        CHECK(read.state == ReadState::Success);
+        CHECK_U64(read.data.i64.size(), 3);
+        CHECK_I64(read.data.i64[0], 1);
+        CHECK_I64(read.data.i64[1], -2);
+        CHECK_I64(read.data.i64[2], 300000);
+        CHECK(desc.value().dataset->type.order == ByteOrder::Big);
+    }
+    {
+        auto desc = file.describe("/be_uint64");
+        const DataRead read = read_dataset(file, "/be_uint64", full_selection(desc.value().dataset->space),
+                                           ReadLimits{});
+        CHECK_U64(read.data.u64[0], 1);
+        CHECK_U64(read.data.u64[1], (uint64_t{1} << 63) + 5);
+    }
+    {
+        auto desc = file.describe("/be_float32");
+        const DataRead read = read_dataset(file, "/be_float32", full_selection(desc.value().dataset->space),
+                                           ReadLimits{});
+        CHECK_DOUBLE(read.data.f32[0], 1.25);
+        CHECK_DOUBLE(read.data.f32[1], -2.5);
+    }
+    {
+        auto desc = file.describe("/be_float64");
+        const DataRead read = read_dataset(file, "/be_float64", full_selection(desc.value().dataset->space),
+                                           ReadLimits{});
+        CHECK_DOUBLE(read.data.f64[0], 0.1);
+        CHECK_DOUBLE(read.data.f64[1], 1e300);
+    }
+
+    // Shape semantics.
+    {
+        const ObjectEntry *array_len1 = find_entry(listing, "array_len1");
+        CHECK(array_len1 && array_len1->dataset);
+        CHECK(array_len1->dataset->space.space_class == SpaceClass::Simple);
+        CHECK_U64(array_len1->dataset->space.rank, 1);
+        CHECK_U64(array_len1->dataset->space.element_count, 1);
+        CHECK_TEXT(format_shape_text(array_len1->dataset->space), "[1]");
+        const DataRead read = read_dataset(file, "/array_len1",
+                                           full_selection(array_len1->dataset->space), ReadLimits{});
+        CHECK(read.state == ReadState::Success);
+        CHECK(!read.scalar_space);
+        CHECK_U64(read.data.f64.size(), 1);
+        CHECK_DOUBLE(read.data.f64[0], 3.5);
+    }
+    {
+        const ObjectEntry *zero = find_entry(listing, "zero_len_2d");
+        CHECK(zero && zero->dataset);
+        CHECK(zero->dataset->space.space_class == SpaceClass::Simple);
+        CHECK_TEXT(format_shape_text(zero->dataset->space), "[0, 3]");
+        CHECK_U64(zero->dataset->space.element_count, 0);
+        CHECK(zero->dataset->space.is_empty());
+        const DataRead read = read_dataset(file, "/zero_len_2d", full_selection(zero->dataset->space),
+                                           ReadLimits{});
+        CHECK(read.state == ReadState::Empty);
+        CHECK(read.data.size() == 0);
+    }
+    {
+        const ObjectEntry *null_entry = find_entry(listing, "null_dataspace");
+        CHECK(null_entry && null_entry->dataset);
+        CHECK(null_entry->dataset->space.space_class == SpaceClass::Null);
+        CHECK_U64(null_entry->dataset->space.element_count, 0);
+        const DataRead read = read_dataset(file, "/null_dataspace", {}, ReadLimits{});
+        CHECK(read.state == ReadState::Empty);
+    }
+    // Scalar vs Simple [1] distinction in Type/Space metadata.
+    {
+        auto scalar_desc = file.describe("/int32_scalar");
+        CHECK(scalar_desc.ok() && scalar_desc.value().dataset);
+        CHECK(scalar_desc.value().dataset->space.space_class == SpaceClass::Scalar);
+        CHECK(scalar_desc.value().dataset->space.is_scalar());
+    }
+
+    // Matrix and partial hyperslab selection.
+    {
+        auto matrix = file.describe("/matrix_3x4");
+        CHECK(matrix.ok());
+        const auto &space = matrix.value().dataset->space;
+        CHECK_U64(space.rank, 2);
+        CHECK_U64(space.dims[0], 3);
+        CHECK_U64(space.dims[1], 4);
+        CHECK_U64(space.element_count, 12);
+        const DataRead full = read_dataset(file, "/matrix_3x4", full_selection(space), ReadLimits{});
+        CHECK_U64(full.data.i64.size(), 12);
+        CHECK_I64(full.data.i64[11], 11);
+        CHECK(full.selection_is_full);
+        const DataRead part = read_dataset(file, "/matrix_3x4", {{1, 2}, {2, 2}}, ReadLimits{});
+        CHECK(part.state == ReadState::Success);
+        CHECK(!part.selection_is_full);
+        CHECK_U64(part.data.i64.size(), 4);
+        CHECK_I64(part.data.i64[0], 6);
+        CHECK_I64(part.data.i64[1], 7);
+        CHECK_I64(part.data.i64[2], 10);
+        CHECK_I64(part.data.i64[3], 11);
+        const DataRead outside = read_dataset(file, "/matrix_3x4", {{2, 0}, {2, 4}}, ReadLimits{});
+        CHECK(outside.state == ReadState::Error);
+        CHECK(!outside.message.empty());
+        const DataRead wrong_rank = read_dataset(file, "/matrix_3x4", {{0}, {1}}, ReadLimits{});
+        CHECK(wrong_rank.state == ReadState::Error);
+    }
+    // Large 1D / high-dimensional metadata and budget limit.
+    {
+        auto big = file.describe("/array_1d_5000");
+        CHECK(big.ok());
+        CHECK_U64(big.value().dataset->space.element_count, 5000);
+        const DataRead whole = read_dataset(file, "/array_1d_5000",
+                                            full_selection(big.value().dataset->space), ReadLimits{});
+        CHECK(whole.state == ReadState::OverBudget);
+        const DataRead prefix = read_dataset(file, "/array_1d_5000", {{0}, {1024}}, ReadLimits{});
+        CHECK(prefix.state == ReadState::Success);
+        CHECK_U64(prefix.data.i64.size(), 1024);
+        CHECK_I64(prefix.data.i64[0], 0);
+        CHECK_I64(prefix.data.i64[1023], 1023);
+    }
+    {
+        auto high = file.describe("/highdim_3x4x5");
+        CHECK(high.ok());
+        CHECK_U64(high.value().dataset->space.rank, 3);
+        CHECK_U64(high.value().dataset->space.element_count, 60);
+        const viewer::ContentPlan plan = viewer::plan_dataset_content(*high.value().dataset);
+        CHECK(plan.presentation == viewer::ContentPresentation::Property);
+        CHECK(plan.pre_state == ReadState::Unsupported);
+        const viewer::ContentPlan preview_plan = viewer::plan_dataset_preview(*high.value().dataset);
+        CHECK(preview_plan.pre_state == ReadState::Success);
+    }
+
+    // Strings.
+    {
+        const DataRead read = read_dataset(file, "/utf8_scalar", {}, ReadLimits{});
+        CHECK(read.state == ReadState::Success);
+        CHECK_TEXT(read.data.strings[0], "中文 UTF-8 字符串");
+        auto desc = file.describe("/utf8_scalar");
+        const auto decoded = viewer::decode_string(read.data.strings[0], desc.value().dataset->type);
+        CHECK_TEXT(decoded.display, "中文 UTF-8 字符串");
+        CHECK(!decoded.invalid_utf8);
+        CHECK(decoded_string_diagnostics(decoded).empty());
+    }
+    {
+        const DataRead empty = read_dataset(file, "/empty_string", {}, ReadLimits{});
+        CHECK(empty.state == ReadState::Success);
+        CHECK(empty.data.strings.size() == 1 && empty.data.strings[0].empty());
+        const DataRead preview = read_dataset(file, "/empty_string", {}, ReadLimits{});
+        auto desc = file.describe("/empty_string");
+        const viewer::ObjectPreview p = viewer::make_value_preview(
+            desc.value().dataset->type, desc.value().dataset->space, preview);
+        CHECK_TEXT(p.text, "（空字符串）");
+        CHECK(p.has_full_value && p.full_value.empty());
+    }
+    {
+        auto desc = file.describe("/string_array_1d");
+        const DataRead read = read_dataset(file, "/string_array_1d",
+                                           full_selection(desc.value().dataset->space), ReadLimits{});
+        CHECK(read.state == ReadState::Success);
+        CHECK_U64(read.data.strings.size(), 4);
+        CHECK_TEXT(read.data.strings[1], "中文");
+        CHECK_TEXT(read.data.strings[2], "");
+    }
+    {
+        auto desc = file.describe("/fixed_string_array");
+        CHECK(desc.value().dataset->type.variable_length == false);
+        CHECK_U64(desc.value().dataset->type.size, 6);
+        const DataRead read = read_dataset(file, "/fixed_string_array",
+                                           full_selection(desc.value().dataset->space), ReadLimits{});
+        CHECK(read.state == ReadState::Success);
+        const auto decoded = viewer::decode_string(read.data.strings[1], desc.value().dataset->type);
+        CHECK_TEXT(decoded.logical, "def");
+    }
+    {
+        const viewer::JsonFormatResult valid_json =
+            viewer::format_json("{\"name\":\"示例\",\"count\":3,\"ratio\":1.50,\"items\":[true,null,\"x\"],\"big\":1234567890123456789}");
+        CHECK(valid_json.ok);
+        CHECK(valid_json.formatted.find("1234567890123456789") != std::string::npos);
+    }
+    // VLEN allocation budget enforced via custom allocator.
+    {
+        ReadLimits tiny;
+        tiny.max_elements = 8;
+        tiny.max_bytes = 64 * 1024;
+        tiny.max_vlen_alloc_bytes = 4;
+        auto desc = file.describe("/long_string_300");
+        auto r = file.read_dataset("/long_string_300", full_selection(desc.value().dataset->space), tiny);
+        CHECK(r.ok());
+        if (r.ok()) {
+            CHECK(r.value().state == ReadState::OverBudget);
+            CHECK(r.value().message.find("预算") != std::string::npos ||
+                  r.value().message.find("上限") != std::string::npos);
+        }
+    }
+    // Fixed-size budget check before reading.
+    {
+        ReadLimits tiny;
+        tiny.max_elements = 100;
+        tiny.max_bytes = 8;
+        auto r = file.read_dataset("/fixed_string_array", {{0}, {3}}, tiny);
+        CHECK(r.ok());
+        if (r.ok()) CHECK(r.value().state == ReadState::OverBudget);
+    }
+}
+
+void test_containers_file() {
+    using namespace h5b::core;
+    File file = open_sample("containers.h5");
+    auto listing_result = file.list_group("/");
+    CHECK(listing_result.ok());
+    if (!listing_result.ok()) return;
+    const GroupListing &listing = listing_result.value();
+
+    // Enum.
+    {
+        const ObjectEntry *entry = find_entry(listing, "enum_scalar");
+        CHECK(entry && entry->dataset);
+        const TypeInfo &type = entry->dataset->type;
+        CHECK(type.type_class == TypeClass::Enum);
+        CHECK_U64(type.enum_members.size(), 4);
+        CHECK(type.super && type.super->type_class == TypeClass::Integer);
+        bool found_red = false, found_unknown = false;
+        for (const auto &member : type.enum_members) {
+            if (member.name == "Red") {
+                CHECK_TEXT(viewer::enum_member_value_text(member, *type.super), "0");
+                found_red = true;
+            }
+            if (member.name == "Unknown") {
+                CHECK_TEXT(viewer::enum_member_value_text(member, *type.super), "3");
+                found_unknown = true;
+            }
+        }
+        CHECK(found_red && found_unknown);
+        CHECK(viewer::type_name_short(type).find("Enum") != std::string::npos);
+        const DataRead read = read_dataset(file, "/enum_scalar", {}, ReadLimits{});
+        CHECK(read.state == ReadState::Unsupported);
+    }
+    // Compound.
+    {
+        const ObjectEntry *entry = find_entry(listing, "compound_points");
+        CHECK(entry && entry->dataset);
+        const TypeInfo &type = entry->dataset->type;
+        CHECK(type.type_class == TypeClass::Compound);
+        CHECK_U64(type.members.size(), 4);
+        CHECK_TEXT(type.members[0].name, "x");
+        CHECK_TEXT(type.members[1].name, "y");
+        CHECK_TEXT(type.members[2].name, "id");
+        CHECK_TEXT(type.members[3].name, "flag");
+        CHECK(type.members[0].type->type_class == TypeClass::Float);
+        CHECK(type.members[0].type->size == 4);
+        CHECK(type.members[1].offset == 4);
+        CHECK(type.members[2].offset == 12);
+        CHECK_U64(type.members[3].offset, 16);
+        CHECK_U64(entry->num_attrs, 1);
+        const DataRead read = read_dataset(file, "/compound_points",
+                                           full_selection(entry->dataset->space), ReadLimits{});
+        CHECK(read.state == ReadState::Unsupported);
+        const ObjectEntry *nested = find_entry(listing, "compound_nested");
+        CHECK(nested && nested->dataset);
+        CHECK(nested->dataset->type.type_class == TypeClass::Compound);
+        CHECK(nested->dataset->type.members[0].type->type_class == TypeClass::Compound);
+        CHECK_U64(nested->dataset->type.members[0].type->members.size(), 4);
+    }
+    // H5T_ARRAY and named datatypes.
+    {
+        const ObjectEntry *entry = find_entry(listing, "array_dtype_ds");
+        CHECK(entry && entry->dataset);
+        CHECK(entry->dataset->type.type_class == TypeClass::Array);
+        CHECK_U64(entry->dataset->type.array_dims.size(), 2);
+        CHECK_U64(entry->dataset->type.array_dims[0], 2);
+        CHECK_U64(entry->dataset->type.array_dims[1], 3);
+        CHECK(entry->dataset->type.super && entry->dataset->type.super->type_class == TypeClass::Float);
+        CHECK_U64(entry->dataset->space.element_count, 2); // Dataset shape is (2,), not [2,3]
+        const DataRead read = read_dataset(file, "/array_dtype_ds",
+                                           full_selection(entry->dataset->space), ReadLimits{});
+        CHECK(read.state == ReadState::Unsupported);
+
+        const ObjectEntry *named = find_entry(listing, "named_compound");
+        CHECK(named && named->kind == ObjectKind::NamedDatatype && named->named_type);
+        CHECK(named->named_type->type_class == TypeClass::Compound);
+        CHECK(named->named_type->members.size() == 4);
+        const ObjectEntry *named_array = find_entry(listing, "named_array_type");
+        CHECK(named_array && named_array->kind == ObjectKind::NamedDatatype && named_array->named_type);
+        CHECK(named_array->named_type->type_class == TypeClass::Array);
+        const ObjectEntry *named_int = find_entry(listing, "named_int32");
+        CHECK(named_int && named_int->kind == ObjectKind::NamedDatatype && named_int->named_type);
+        CHECK(named_int->named_type->type_class == TypeClass::Integer);
+    }
+    // Vlen sequence and references.
+    {
+        const ObjectEntry *vlen = find_entry(listing, "vlen_sequence");
+        CHECK(vlen && vlen->dataset);
+        CHECK(vlen->dataset->type.type_class == TypeClass::Vlen);
+        CHECK(vlen->dataset->type.super &&
+              vlen->dataset->type.super->type_class == TypeClass::Integer);
+        const DataRead read = read_dataset(file, "/vlen_sequence",
+                                           full_selection(vlen->dataset->space), ReadLimits{});
+        CHECK(read.state == ReadState::Unsupported);
+        const ObjectEntry *refs = find_entry(listing, "references");
+        CHECK(refs && refs->dataset);
+        CHECK(refs->dataset->type.type_class == TypeClass::Reference);
+    }
+    {
+        const ObjectEntry *complex_entry = find_entry(listing, "complex64_array");
+        CHECK(complex_entry && complex_entry->dataset);
+        CHECK(complex_entry->dataset->type.type_class == TypeClass::Compound ||
+              complex_entry->dataset->type.type_class == TypeClass::Complex);
+    }
+    // Virtual dataset blocked before reading.
+    {
+        const ObjectEntry *vds = find_entry(listing, "vds_blocked");
+        CHECK(vds && vds->dataset);
+        CHECK(vds->dataset->layout == DatasetLayout::Virtual);
+        CHECK(vds->dataset->is_virtual);
+        CHECK(vds->dataset->content_read_blocked);
+        CHECK(vds->dataset->virtual_source_count == 2);
+        const DataRead read = read_dataset(file, "/vds_blocked",
+                                           full_selection(vds->dataset->space), ReadLimits{});
+        CHECK(read.state == ReadState::Blocked);
+        CHECK(!read.message.empty());
+    }
+    // Dataset attributes.
+    {
+        auto attrs = file.list_attributes("/annotated_scalar");
+        CHECK(attrs.ok());
+        if (attrs.ok()) {
+            CHECK_U64(attrs.value().attributes.size(), 6);
+        }
+        ReadLimits limits;
+        limits.max_elements = 8;
+        limits.max_bytes = 64 * 1024;
+        auto unit = file.read_attribute("/annotated_scalar", "unit", limits);
+        CHECK(unit.ok() && unit.value().state == ReadState::Success);
+        if (unit.ok()) CHECK_TEXT(unit.value().data.strings[0], "m/s");
+        auto valid = file.read_attribute("/annotated_scalar", "valid", limits);
+        CHECK(valid.ok() && valid.value().state == ReadState::Success);
+        if (valid.ok()) CHECK_I64(valid.value().data.i64[0], 1);
+        auto limits_attr = file.read_attribute("/annotated_scalar", "limits", limits);
+        CHECK(limits_attr.ok() && limits_attr.value().state == ReadState::Success);
+        if (limits_attr.ok()) {
+            CHECK_U64(limits_attr.value().data.f64.size(), 2);
+            CHECK_DOUBLE(limits_attr.value().data.f64[1], 10.0);
+        }
+        auto long_name = file.read_attribute("/annotated_scalar", "long_name", limits);
+        CHECK(long_name.ok() && long_name.value().state == ReadState::NeedsExplicit);
+        limits.allow_unbounded_vlen = true;
+        auto long_name2 = file.read_attribute("/annotated_scalar", "long_name", limits);
+        CHECK(long_name2.ok() && long_name2.value().state == ReadState::Success);
+        if (long_name2.ok()) CHECK_TEXT(long_name2.value().data.strings[0], "速度");
+        auto empty_text = file.read_attribute("/annotated_scalar", "empty_text", limits);
+        CHECK(empty_text.ok() && empty_text.value().state == ReadState::Success);
+        if (empty_text.ok()) CHECK(empty_text.value().data.strings[0].empty());
+    }
+    // Attribute content planning: preview vs explicit.
+    {
+        auto attrs = file.list_attributes("/annotated_scalar");
+        CHECK(attrs.ok());
+        if (attrs.ok()) {
+            for (const auto &attr : attrs.value().attributes) {
+                if (attr.name == "unit") {
+                    const auto preview_plan = viewer::plan_attribute_content(attr, false);
+                    CHECK(preview_plan.pre_state == ReadState::Success);
+                    const auto detail_plan = viewer::plan_attribute_content(attr, true);
+                    CHECK(detail_plan.pre_state == ReadState::Success);
+                    CHECK(detail_plan.presentation == viewer::ContentPresentation::Text);
+                }
+                if (attr.name == "limits") {
+                    const auto preview_plan = viewer::plan_attribute_content(attr, false);
+                    CHECK(preview_plan.pre_state == ReadState::Success);
+                    const auto detail_plan = viewer::plan_attribute_content(attr, true);
+                    CHECK(detail_plan.presentation == viewer::ContentPresentation::NumericTable);
+                }
+                if (attr.name == "long_name") {
+                    const auto preview_plan = viewer::plan_attribute_content(attr, false);
+                    CHECK(preview_plan.pre_state == ReadState::NeedsExplicit);
+                    const auto detail_plan = viewer::plan_attribute_content(attr, true);
+                    CHECK(detail_plan.pre_state == ReadState::NeedsExplicit);
+                    const auto granted = viewer::plan_attribute_content(attr, true, true);
+                    CHECK(granted.pre_state == ReadState::Success);
+                    CHECK(granted.limits.allow_unbounded_vlen);
+                }
+            }
+        }
+    }
+}
+
+void test_special_file() {
+    using namespace h5b::core;
+    using namespace h5b::viewer;
+    File file = open_sample("special.h5");
+    auto listing_result = file.list_group("/");
+    CHECK(listing_result.ok());
+    if (!listing_result.ok()) return;
+    const GroupListing &listing = listing_result.value();
+
+    auto read_string_scalar = [&](const std::string &path) -> std::pair<DataRead, TypeInfo> {
+        auto desc = file.describe(path);
+        CHECK_MSG(desc.ok(), path + ": " + desc.error());
+        if (!desc.ok()) return {{}, {}};
+        const DataRead read = read_dataset(file, path, {}, ReadLimits{});
+        return {read, desc.value().dataset->type};
+    };
+
+    {
+        auto [read, type] = read_string_scalar("/fixed_nullterm");
+        CHECK(read.state == ReadState::Success);
+        CHECK_U64(type.size, 8);
+        CHECK(type.str_pad == StringPad::NullTerm);
+        const auto decoded = decode_string(read.data.strings[0], type);
+        CHECK_TEXT(decoded.logical, "abc");
+        CHECK(decoded.trailing_nonzero_after_nul);
+        CHECK(!decoded.invalid_utf8);
+        CHECK_TEXT(decoded.display, "abc");
+        CHECK(!decoded_string_diagnostics(decoded).empty());
+        CHECK_TEXT(hex_dump(std::string("AB", 2)).substr(0, 8), "00000000");
+    }
+    {
+        auto [read, type] = read_string_scalar("/fixed_nullpad");
+        const auto decoded = decode_string(read.data.strings[0], type);
+        CHECK_TEXT(decoded.logical, "abc");
+        CHECK(!decoded.trailing_nonzero_after_nul);
+        CHECK(!decoded.invalid_utf8);
+    }
+    {
+        auto [read, type] = read_string_scalar("/fixed_spacepad");
+        CHECK(type.str_pad == StringPad::SpacePad);
+        const auto decoded = decode_string(read.data.strings[0], type);
+        CHECK_TEXT(decoded.logical, "abc");
+        CHECK(decoded.padded_trimmed);
+        CHECK_TEXT(decoded.storage_raw, "abc     ");
+    }
+    {
+        auto [read, type] = read_string_scalar("/fixed_utf8_chinese");
+        CHECK(type.cset == StringCset::Utf8);
+        const auto decoded = decode_string(read.data.strings[0], type);
+        CHECK_TEXT(decoded.logical, "中文");
+        CHECK(!decoded.invalid_utf8);
+        CHECK(!decoded.cset_mismatch);
+    }
+    {
+        auto [read, type] = read_string_scalar("/fixed_ascii_mismatch");
+        CHECK(type.cset == StringCset::Ascii);
+        const auto decoded = decode_string(read.data.strings[0], type);
+        CHECK(decoded.cset_mismatch);
+        CHECK_TEXT(decoded.logical, "中文");
+        CHECK(!decoded.invalid_utf8);
+        CHECK(decoded_string_diagnostics(decoded).find("ASCII") != std::string::npos);
+    }
+    {
+        auto [read, type] = read_string_scalar("/fixed_invalid_utf8");
+        const auto decoded = decode_string(read.data.strings[0], type);
+        CHECK(decoded.invalid_utf8);
+        CHECK_TEXT(decoded.display, "\\xFF\\xFEAB");
+        CHECK(decoded.logical.size() == 4);
+        CHECK_TEXT(decoded.logical.substr(2, 2), "AB");
+        // Raw bytes are preserved in storage_raw.
+        CHECK(static_cast<unsigned char>(decoded.storage_raw[0]) == 0xFF);
+        CHECK(static_cast<unsigned char>(decoded.storage_raw[1]) == 0xFE);
+    }
+    {
+        auto [read, type] = read_string_scalar("/fixed_embedded_nul_spacepad");
+        const auto decoded = decode_string(read.data.strings[0], type);
+        CHECK(decoded.embedded_nul);
+        CHECK(decoded.padded_trimmed);
+        CHECK(decoded.logical == std::string("ab\0cd", 5));
+        CHECK(decoded.display.find("\\0") != std::string::npos);
+    }
+    {
+        auto [read, type] = read_string_scalar("/fixed_full_no_terminator");
+        const auto decoded = decode_string(read.data.strings[0], type);
+        CHECK_TEXT(decoded.logical, "abcd");
+        CHECK(!decoded.trailing_nonzero_after_nul);
+    }
+    {
+        auto [read, type] = read_string_scalar("/fixed_long_200");
+        const auto decoded = decode_string(read.data.strings[0], type);
+        CHECK_U64(decoded.logical.size(), 200);
+        auto desc = file.describe("/fixed_long_200");
+        const ObjectPreview preview = make_value_preview(type, desc.value().dataset->space, read);
+        CHECK(preview.kind == PreviewKind::Text);
+        CHECK(preview.truncated);
+        CHECK(utf8_is_valid(preview.text));
+        CHECK(preview.has_full_value);
+        CHECK_U64(preview.full_value.size(), 200);
+        CHECK(utf8_codepoint_count(preview.text) <= 129);
+    }
+    // Vlen strings & JSON.
+    {
+        auto [read, type] = read_string_scalar("/vlen_scalar");
+        CHECK(read.state == ReadState::Success);
+        CHECK(type.variable_length);
+        const auto decoded = decode_string(read.data.strings[0], type);
+        CHECK_TEXT(decoded.logical, "可变长度字符串 hello");
+        auto [json_read, json_type] = read_string_scalar("/json_scalar");
+        CHECK(json_read.state == ReadState::Success);
+        const auto formatted = format_json(json_read.data.strings[0]);
+        CHECK(formatted.ok);
+        CHECK(formatted.formatted.find("\"value\": 1.5") != std::string::npos);
+        CHECK(formatted.formatted.find("\"flags\"") != std::string::npos);
+    }
+    {
+        auto desc = file.describe("/vlen_array");
+        const DataRead read = read_dataset(file, "/vlen_array",
+                                           full_selection(desc.value().dataset->space), ReadLimits{});
+        CHECK(read.state == ReadState::Success);
+        CHECK_U64(read.data.strings.size(), 3);
+        CHECK_TEXT(read.data.strings[0], "");
+        CHECK_TEXT(read.data.strings[1], "short");
+        CHECK_TEXT(read.data.strings[2], "中文 UTF-8");
+    }
+    {
+        auto desc = file.describe("/fixed_string_array");
+        const ObjectPreview preview = make_value_preview(
+            desc.value().dataset->type, desc.value().dataset->space,
+            read_dataset(file, "/fixed_string_array",
+                         full_selection(desc.value().dataset->space), ReadLimits{}));
+        CHECK(preview.kind == PreviewKind::StringArray);
+        CHECK(preview.text.find("a") != std::string::npos);
+        CHECK(preview.text.find("b") != std::string::npos);
+        CHECK(preview.text.find("c") != std::string::npos);
+    }
+    // Attributes.
+    {
+        ReadLimits limits;
+        limits.max_elements = 8;
+        limits.max_bytes = 64 * 1024;
+        auto fixed_attr = file.read_attribute("/", "fixed_attr", limits);
+        CHECK(fixed_attr.ok() && fixed_attr.value().state == ReadState::Success);
+        if (fixed_attr.ok())
+            CHECK(fixed_attr.value().data.strings[0] == std::string("attr\0\0\0\0", 8));
+        auto vlen_attr = file.read_attribute("/", "vlen_attr", limits);
+        CHECK(vlen_attr.ok() && vlen_attr.value().state == ReadState::NeedsExplicit);
+        limits.allow_unbounded_vlen = true;
+        auto vlen_attr2 = file.read_attribute("/", "vlen_attr", limits);
+        CHECK(vlen_attr2.ok() && vlen_attr2.value().state == ReadState::Success);
+        if (vlen_attr2.ok()) CHECK_TEXT(vlen_attr2.value().data.strings[0], "可变属性文本");
+        auto note = file.read_attribute("/fixed_nullpad", "note", limits);
+        CHECK(note.ok() && note.value().state == ReadState::Success);
+        auto attrs = file.list_attributes("/fixed_nullpad");
+        CHECK(attrs.ok() && attrs.value().attributes.size() == 1);
+        if (attrs.ok()) {
+            const auto preview = make_value_preview(attrs.value().attributes[0].type,
+                                                    attrs.value().attributes[0].space,
+                                                    note.value());
+            CHECK(preview.kind == PreviewKind::Text);
+            CHECK_TEXT(preview.full_value, "note pad");
+        }
+    }
+    // Opaque / bitfield metadata and unsupported content.
+    {
+        const ObjectEntry *opaque = find_entry(listing, "opaque_ds");
+        CHECK(opaque && opaque->dataset);
+        CHECK(opaque->dataset->type.type_class == TypeClass::Opaque);
+        CHECK_TEXT(opaque->dataset->type.opaque_tag, "test_opaque");
+        const DataRead read = read_dataset(file, "/opaque_ds",
+                                           full_selection(opaque->dataset->space), ReadLimits{});
+        CHECK(read.state == ReadState::Unsupported);
+        const ObjectEntry *bitfield = find_entry(listing, "bitfield_ds");
+        CHECK(bitfield && bitfield->dataset);
+        CHECK(bitfield->dataset->type.type_class == TypeClass::Bitfield);
+        CHECK_U64(bitfield->dataset->type.precision, 16);
+    }
+    // External raw storage blocked.
+    {
+        const ObjectEntry *ext_raw = find_entry(listing, "external_raw");
+        CHECK(ext_raw && ext_raw->dataset);
+        CHECK(ext_raw->dataset->has_external_storage);
+        CHECK(ext_raw->dataset->external_file_count == 1);
+        CHECK(ext_raw->dataset->content_read_blocked);
+        const DataRead read = read_dataset(file, "/external_raw",
+                                           full_selection(ext_raw->dataset->space), ReadLimits{});
+        CHECK(read.state == ReadState::Blocked);
+    }
+    // Links.
+    {
+        const ObjectEntry *ext_link = find_entry(listing, "ext_link");
+        CHECK(ext_link && !ext_link->resolved);
+        CHECK(ext_link->link_kind == LinkKind::External);
+        CHECK_TEXT(ext_link->link_target, "other_file.h5::/target");
+        CHECK(ext_link->link_error.find("外部链接") != std::string::npos);
+        auto desc = file.describe("/ext_link");
+        CHECK(!desc.ok());
+        CHECK(desc.error().find("外部链接") != std::string::npos);
+
+        const ObjectEntry *soft = find_entry(listing, "soft_to_fixed");
+        CHECK(soft && soft->resolved);
+        CHECK(soft->link_kind == LinkKind::Soft);
+        CHECK_TEXT(soft->link_target, "/fixed_nullpad");
+        CHECK(soft->kind == ObjectKind::Dataset);
+        CHECK(soft->dataset != nullptr);
+        {
+            const DataRead read = read_dataset(file, "/soft_to_fixed", {}, ReadLimits{});
+            CHECK(read.state == ReadState::Success);
+        }
+        auto soft_desc = file.describe("/soft_to_fixed");
+        CHECK(soft_desc.ok());
+        if (soft_desc.ok()) {
+            CHECK(soft_desc.value().incoming_link_kind == LinkKind::Soft);
+            CHECK_TEXT(soft_desc.value().incoming_link_target, "/fixed_nullpad");
+        }
+
+        const ObjectEntry *dangling = find_entry(listing, "soft_dangling");
+        CHECK(dangling && !dangling->resolved);
+        CHECK(dangling->link_kind == LinkKind::Soft);
+        CHECK(!dangling->link_error.empty());
+        auto dangling_desc = file.describe("/soft_dangling");
+        CHECK(!dangling_desc.ok());
+
+        const ObjectEntry *cycle_a = find_entry(listing, "soft_cycle_a");
+        CHECK(cycle_a && !cycle_a->resolved);
+        CHECK(cycle_a->link_error.find("循环") != std::string::npos);
+        const ObjectEntry *to_ext = find_entry(listing, "soft_to_ext");
+        CHECK(to_ext && !to_ext->resolved);
+        CHECK(to_ext->link_error.find("外部链接") != std::string::npos);
+        const ObjectEntry *alias = find_entry(listing, "hard_alias");
+        CHECK(alias && alias->resolved && alias->link_kind == LinkKind::Hard);
+        CHECK(alias->kind == ObjectKind::Dataset);
+        {
+            const DataRead read = read_dataset(file, "/hard_alias", {}, ReadLimits{});
+            CHECK(read.state == ReadState::Success);
+        }
+    }
+    // Group cycles.
+    {
+        const ObjectEntry *loop = find_entry(listing, "loop");
+        CHECK(loop && loop->resolved && loop->kind == ObjectKind::Group && !loop->cycle);
+        auto loop_listing = file.list_group("/loop");
+        CHECK(loop_listing.ok());
+        if (loop_listing.ok()) {
+            const ObjectEntry *self = find_entry(loop_listing.value(), "self");
+            CHECK(self && self->cycle && self->kind == ObjectKind::Group);
+            const ObjectEntry *sub = find_entry(loop_listing.value(), "sub");
+            CHECK(sub && !sub->cycle && sub->kind == ObjectKind::Group);
+        }
+        auto sub_listing = file.list_group("/loop/sub");
+        CHECK(sub_listing.ok());
+        if (sub_listing.ok()) {
+            const ObjectEntry *back = find_entry(sub_listing.value(), "back");
+            CHECK(back && back->cycle && back->kind == ObjectKind::Group);
+            const ObjectEntry *value = find_entry(sub_listing.value(), "value");
+            CHECK(value && !value->cycle && value->kind == ObjectKind::Dataset);
+            const DataRead read = read_dataset(file, "/loop/sub/value", {}, ReadLimits{});
+            CHECK(read.state == ReadState::Success);
+            CHECK_I64(read.data.i64[0], 7);
+        }
+        auto cycle_desc = file.describe("/loop/self");
+        CHECK(!cycle_desc.ok());
+        CHECK(cycle_desc.error().find("循环") != std::string::npos);
+        auto cycle_list = file.list_group("/loop/sub/back");
+        CHECK(!cycle_list.ok());
+        CHECK(cycle_list.error().find("循环") != std::string::npos);
+        // A soft link to /loop in a different branch is a valid, non-cyclic path.
+        auto alt_listing = file.list_group("/alt");
+        CHECK(alt_listing.ok());
+        if (alt_listing.ok()) {
+            const ObjectEntry *linked = find_entry(alt_listing.value(), "linked_loop");
+            CHECK(linked && linked->resolved && linked->kind == ObjectKind::Group);
+            CHECK(!linked->cycle);
+        }
+        auto alt_linked = file.list_group("/alt/linked_loop");
+        CHECK(alt_linked.ok());
+        if (alt_linked.ok()) {
+            const ObjectEntry *self = find_entry(alt_linked.value(), "self");
+            CHECK(self && self->cycle);
+            const ObjectEntry *sub = find_entry(alt_linked.value(), "sub");
+            CHECK(sub && !sub->cycle);
+        }
+    }
+}
+
+void test_session() {
+    using namespace h5b::doc;
+    using namespace h5b::viewer;
+    auto opened = FileSession::open(sample_path("basic.h5"));
+    CHECK(opened.ok());
+    if (!opened.ok()) return;
+    auto session = opened.take();
+
+    CHECK(session->location().path == "/");
+    CHECK(session->location().kind == core::ObjectKind::Group);
+    CHECK(session->history().size() == 1);
+    CHECK(!session->can_go_back());
+    CHECK(!session->can_go_forward());
+    CHECK(!session->can_go_up());
+    CHECK(session->current_listing() != nullptr);
+    if (session->current_listing()) {
+        const auto &listing = *session->current_listing();
+        auto sorted = filter_and_sort_entries(listing, "", GroupSortMode::KindThenName);
+        CHECK_U64(sorted.size(), 6);
+        // Group-first ordering: groups before other kinds, alphabetical inside.
+        CHECK_TEXT(sorted[0]->name, "data");
+        auto filtered = filter_and_sort_entries(listing, "META", GroupSortMode::KindThenName);
+        CHECK_U64(filtered.size(), 1);
+        CHECK_TEXT(filtered[0]->name, "metadata");
+        auto desc = filter_and_sort_entries(listing, "", GroupSortMode::NameDescending);
+        CHECK_TEXT(desc[0]->name, "same_b");
+    }
+
+    // Select only updates selection/preview, not history.
+    std::string error;
+    CHECK(session->select_entry("/metadata", error));
+    CHECK(session->selection_path() == "/metadata");
+    CHECK(session->history().size() == 1);
+    CHECK(session->history()[0].selection_path == "/metadata");
+    {
+        const auto *entry = session->selected_entry();
+        CHECK(entry != nullptr);
+        if (entry) {
+            session->begin_ui_frame();
+            const auto preview = session->preview_for_entry(*entry, true);
+            CHECK(preview.kind == PreviewKind::Group);
+        }
+    }
+    CHECK(!session->select_entry("/does_not_exist", error));
+    CHECK(!error.empty());
+
+    // Enter group: filter resets, selection clears, history grows.
+    session->set_filter("meta");
+    CHECK(session->navigate_to_path("/data", error));
+    CHECK(session->location().path == "/data");
+    CHECK(session->history().size() == 2);
+    CHECK(session->history_index() == 1);
+    CHECK(session->selection_path().empty());
+    CHECK(session->filter().empty());
+    CHECK(session->can_go_back());
+    CHECK(session->can_go_up());
+    CHECK(session->history()[0].selection_path == "/metadata");
+    CHECK(session->history()[0].filter == "meta");
+
+    // Select a dataset: preview reads bounded content.
+    CHECK(session->select_entry("/data/response", error));
+    CHECK(session->history().size() == 2);
+    {
+        const auto *entry = session->selected_entry();
+        CHECK(entry && entry->dataset);
+        if (entry) {
+            session->begin_ui_frame();
+            const auto preview = session->preview_for_entry(*entry, true);
+            CHECK(preview.kind == PreviewKind::NumericArray);
+            CHECK(preview.text.find("1") != std::string::npos);
+            CHECK(preview.text.find("4.125") != std::string::npos);
+            CHECK(!preview.is_error);
+        }
+    }
+
+    // Open dataset location: main view plan and bounded read.
+    CHECK(session->navigate_to_path("/metadata/rate", error));
+    CHECK(session->location().path == "/metadata/rate");
+    CHECK(session->location().kind == core::ObjectKind::Dataset);
+    CHECK(session->dataset_view() != nullptr);
+    if (session->dataset_view()) {
+        const auto &view = *session->dataset_view();
+        CHECK(view.plan.presentation == ContentPresentation::Scalar);
+        CHECK(view.read_attempted);
+        CHECK(view.error.empty());
+        CHECK(view.read.state == core::ReadState::Success);
+        if (!view.read.data.f64.empty()) CHECK_DOUBLE(view.read.data.f64[0], 50.0);
+    }
+    CHECK(session->history().size() == 3);
+    CHECK(session->can_go_up());
+
+    // Up goes to the parent group, then back restores dataset and selection.
+    CHECK(session->go_up(error));
+    CHECK(session->location().path == "/metadata");
+    CHECK(session->location().kind == core::ObjectKind::Group);
+    CHECK(session->history().size() == 4);
+
+    CHECK(session->go_back(error));
+    CHECK(session->location().path == "/metadata/rate");
+    CHECK(session->history_index() == 2);
+    CHECK(session->go_back(error));
+    CHECK(session->location().path == "/data");
+    CHECK(session->selection_path() == "/data/response");
+    CHECK(session->filter().empty());
+    CHECK(session->history_index() == 1);
+    CHECK(session->go_back(error));
+    CHECK(session->location().path == "/");
+    CHECK(session->selection_path() == "/metadata");
+    CHECK(session->filter() == "meta");
+    CHECK(session->history_index() == 0);
+    CHECK(!session->go_back(error));
+
+    // Forward restores entries without adding history.
+    CHECK(session->go_forward(error));
+    CHECK(session->location().path == "/data");
+    CHECK(session->selection_path() == "/data/response");
+    CHECK(session->history_index() == 1);
+
+    // Navigating after going back clears the forward branch.
+    CHECK(session->navigate_to_path("/nested/deep", error));
+    CHECK(session->history().size() == 3);
+    CHECK(!session->can_go_forward());
+    CHECK(session->location().path == "/nested/deep");
+    CHECK(session->tree_nodes().count("/nested") == 1);
+    CHECK(session->tree_nodes().at("/").expanded);
+    CHECK(session->tree_nodes().at("/nested").expanded);
+
+    // Invalid paths keep location.
+    CHECK(!session->navigate_to_path("/missing/path", error));
+    CHECK(!error.empty());
+    CHECK(session->location().path == "/nested/deep");
+    CHECK(!session->navigate_to_path("relative/path", error));
+    CHECK(session->location().path == "/nested/deep");
+
+    // Tree toggle loads children lazily.
+    session->toggle_tree_node("/nested/deep");
+    auto *node = session->find_tree_node("/nested/deep");
+    CHECK(node && node->expanded && node->loaded && node->listing);
+    if (node && node->listing) CHECK(find_entry(*node->listing, "value") != nullptr);
+
+    // Attribute preview on selected entry: root group attrs.
+    CHECK(session->navigate_to_path("/", error));
+    const AttributeState &root_attrs = session->ensure_attributes("/");
+    CHECK(root_attrs.loaded && !root_attrs.failed);
+    CHECK_U64(root_attrs.list.attributes.size(), 4);
+    session->begin_ui_frame();
+    int needs_explicit = 0;
+    for (const auto &attr : root_attrs.list.attributes) {
+        const auto preview = session->attribute_preview("/", attr, true);
+        if (attr.name == "title") {
+            CHECK(preview.kind == PreviewKind::NeedsExplicit);
+            ++needs_explicit;
+        }
+        if (attr.name == "version") {
+            CHECK(preview.kind == PreviewKind::Scalar);
+            CHECK_TEXT(preview.text, "2");
+            CHECK_TEXT(preview.full_value, "2");
+        }
+        if (attr.name == "scale") {
+            CHECK(preview.kind == PreviewKind::Scalar);
+            CHECK_TEXT(preview.text, "0.5");
+        }
+    }
+    CHECK(needs_explicit == 1);
+
+    // Dataset attribute previews via session.
+    const AttributeState &dataset_attrs = session->ensure_attributes("/data/response");
+    CHECK(dataset_attrs.loaded);
+    CHECK(dataset_attrs.list.attributes.empty());
+
+    // Close path: open failure keeps nothing weird, custom extension is accepted.
+    auto bad = FileSession::open("/tmp/h5b_test_not_hdf5.txt");
+    CHECK(!bad.ok());
+}
+
+void test_session_cycles_and_autopreview() {
+    using namespace h5b::doc;
+    using namespace h5b::viewer;
+    {
+        auto opened = FileSession::open(sample_path("special.h5"));
+        CHECK(opened.ok());
+        if (!opened.ok()) return;
+        auto session = opened.take();
+        std::string error;
+        CHECK(session->navigate_to_path("/loop/sub", error));
+        CHECK(session->location().path == "/loop/sub");
+        const auto *back = [&]() -> const core::ObjectEntry * {
+            if (!session->current_listing()) return nullptr;
+            return find_entry(*session->current_listing(), "back");
+        }();
+        CHECK(back && back->cycle);
+        // Selecting a cyclic branch is allowed for preview, entering is not.
+        CHECK(session->select_entry("/loop/sub/back", error));
+        const auto *selected = session->selected_entry();
+        CHECK(selected && selected->cycle);
+        if (selected) {
+            session->begin_ui_frame();
+            const auto preview = session->preview_for_entry(*selected, true);
+            CHECK(preview.is_error);
+            CHECK(preview.text.find("循环") != std::string::npos);
+        }
+        CHECK(!session->navigate_to_path("/loop/sub/back", error));
+        CHECK(error.find("循环") != std::string::npos);
+        CHECK(session->location().path == "/loop/sub");
+
+        // Direct address of a soft link cycle is rejected and keeps location.
+        CHECK(!session->navigate_to_path("/soft_cycle_a", error));
+        CHECK(session->location().path == "/loop/sub");
+
+        CHECK(session->navigate_to_path("/alt/linked_loop", error));
+        CHECK(session->location().path == "/alt/linked_loop");
+        CHECK(session->current_listing() != nullptr);
+        if (session->current_listing()) {
+            const auto *self = find_entry(*session->current_listing(), "self");
+            CHECK(self && self->cycle);
+            const auto *sub = find_entry(*session->current_listing(), "sub");
+            CHECK(sub && !sub->cycle);
+        }
+    }
+    {
+        auto opened = FileSession::open(sample_path("types.h5"));
+        CHECK(opened.ok());
+        if (!opened.ok()) return;
+        auto session = opened.take();
+        const auto &listing = *session->current_listing();
+        int computed_first_frame = 0;
+        int pending_first_frame = 0;
+        session->begin_ui_frame();
+        for (const auto &entry : listing.entries) {
+            const auto preview = session->preview_for_entry(entry, false);
+            if (preview.kind == PreviewKind::Pending) {
+                ++pending_first_frame;
+            } else if (!preview.is_error && preview.kind != PreviewKind::Empty &&
+                       preview.kind != PreviewKind::Unsupported) {
+                ++computed_first_frame;
+            }
+        }
+        CHECK(computed_first_frame <= viewer::budgets().auto_preview_objects_per_frame);
+        CHECK(pending_first_frame > 0);
+
+        // Subsequent frames finish all previews without exceeding per-frame limits.
+        int total_pending = 0;
+        for (int frame = 0; frame < 30; ++frame) {
+            session->begin_ui_frame();
+            int pending = 0;
+            for (const auto &entry : listing.entries) {
+                const auto preview = session->preview_for_entry(entry, false);
+                if (preview.kind == PreviewKind::Pending) ++pending;
+            }
+            total_pending = pending;
+            if (pending == 0) break;
+        }
+        CHECK(total_pending == 0);
+
+        // Spot-check specific previews.
+        auto find_preview = [&](const std::string &name) {
+            const auto *entry = find_entry(listing, name);
+            CHECK(entry != nullptr);
+            return entry ? session->preview_for_entry(*entry, true) : ObjectPreview{};
+        };
+        CHECK_TEXT(find_preview("int64_negative").full_value, "-9007199254740993");
+        CHECK(find_preview("float64_nan").text == "NaN");
+        CHECK(find_preview("null_dataspace").kind == PreviewKind::Empty);
+        CHECK(find_preview("zero_len_2d").kind == PreviewKind::Empty);
+        const auto highdim_preview = find_preview("highdim_3x4x5");
+        CHECK(highdim_preview.kind == PreviewKind::NumericArray);
+        CHECK(highdim_preview.truncated);
+        const auto long_preview = find_preview("long_string_300");
+        CHECK(long_preview.kind == PreviewKind::Text);
+        CHECK(long_preview.truncated);
+        CHECK(long_preview.has_full_value);
+        const auto json_preview = find_preview("json_valid");
+        CHECK(json_preview.kind == PreviewKind::Text);
+        CHECK(!json_preview.is_error);
+        const auto big_preview = find_preview("matrix_70x40");
+        CHECK(big_preview.kind == PreviewKind::NumericArray);
+        CHECK(big_preview.truncated);
+    }
+}
+
+core::TypeInfo make_int_type(size_t size, bool is_signed) {
+    core::TypeInfo type;
+    type.type_class = core::TypeClass::Integer;
+    type.size = size;
+    type.size_known = true;
+    type.bit_offset = 0;
+    type.precision = size * 8;
+    type.order = core::ByteOrder::Little;
+    type.sign = is_signed ? core::IntSign::Signed : core::IntSign::Unsigned;
+    return type;
+}
+
+core::TypeInfo make_float_type(size_t size) {
+    core::TypeInfo type;
+    type.type_class = core::TypeClass::Float;
+    type.size = size;
+    type.size_known = true;
+    type.bit_offset = 0;
+    type.precision = size * 8;
+    type.order = core::ByteOrder::Little;
+    return type;
+}
+
+core::TypeInfo make_string_type(size_t size, bool vlen, core::StringCset cset = core::StringCset::Utf8,
+                                core::StringPad pad = core::StringPad::NullPad) {
+    core::TypeInfo type;
+    type.type_class = core::TypeClass::String;
+    type.size = size;
+    type.size_known = true;
+    type.variable_length = vlen;
+    type.cset = cset;
+    type.str_pad = pad;
+    return type;
+}
+
+core::SpaceInfo make_scalar_space() {
+    core::SpaceInfo space;
+    space.space_class = core::SpaceClass::Scalar;
+    space.element_count = 1;
+    return space;
+}
+
+core::SpaceInfo make_simple_space(std::vector<uint64_t> dims) {
+    core::SpaceInfo space;
+    space.space_class = core::SpaceClass::Simple;
+    space.rank = static_cast<int>(dims.size());
+    space.dims = std::move(dims);
+    uint64_t count = 1;
+    bool overflow = false;
+    for (uint64_t d : space.dims) {
+        uint64_t product = 0;
+        if (!core::checked_mul_u64(count, d, product)) {
+            overflow = true;
+            break;
+        }
+        count = product;
+    }
+    space.count_overflow = overflow;
+    space.element_count = overflow ? 0 : count;
+    return space;
+}
+
+core::SpaceInfo make_null_space() {
+    core::SpaceInfo space;
+    space.space_class = core::SpaceClass::Null;
+    space.element_count = 0;
+    return space;
+}
+
+core::DatasetInfo make_dataset_info(core::TypeInfo type, core::SpaceInfo space) {
+    core::DatasetInfo info;
+    info.type = std::move(type);
+    info.space = std::move(space);
+    if (!info.space.count_overflow && !core::type_is_variable_size(info.type) &&
+        info.type.size_known) {
+        uint64_t bytes = 0;
+        if (core::checked_mul_u64(info.space.element_count, info.type.size, bytes)) {
+            info.logical_size_known = true;
+            info.logical_size_bytes = bytes;
+        }
+    }
+    return info;
+}
+
+void test_content_plans() {
+    using namespace h5b::core;
+    using namespace h5b::viewer;
+    const BudgetConfig &cfg = budgets();
+
+    // Scalar numeric.
+    {
+        const auto plan =
+            plan_dataset_content(make_dataset_info(make_float_type(8), make_scalar_space()));
+        CHECK(plan.pre_state == ReadState::Success);
+        CHECK(plan.presentation == ContentPresentation::Scalar);
+        CHECK(plan.read_allowed);
+        CHECK(plan.selection.empty());
+        CHECK(plan.limits.max_elements == 1);
+    }
+    // 1D numeric array: prefix of 1024, partial flag.
+    {
+        const auto info = make_dataset_info(make_int_type(4, true), make_simple_space({5000}));
+        const auto plan = plan_dataset_content(info);
+        CHECK(plan.presentation == ContentPresentation::NumericTable);
+        CHECK(plan.pre_state == ReadState::Success);
+        CHECK(plan.selection_is_partial);
+        CHECK(plan.selection.count.size() == 1 && plan.selection.count[0] == cfg.main_1d_elements);
+        CHECK(plan.expected_elements == cfg.main_1d_elements);
+        const auto preview = plan_dataset_preview(info);
+        CHECK(preview.presentation == ContentPresentation::NumericTable);
+        CHECK(preview.selection.count.size() == 1 && preview.selection.count[0] == cfg.list_elements);
+        CHECK(preview.limits.max_elements == cfg.list_elements);
+        CHECK(preview.selection_is_partial);
+    }
+    // 2D matrix: clipped to 64x32; small matrix complete.
+    {
+        const auto info = make_dataset_info(make_float_type(8), make_simple_space({70, 40}));
+        const auto plan = plan_dataset_content(info);
+        CHECK(plan.presentation == ContentPresentation::NumericTable);
+        CHECK(plan.selection.count[0] == cfg.main_matrix_rows);
+        CHECK(plan.selection.count[1] == cfg.main_matrix_cols);
+        CHECK(plan.expected_elements == cfg.main_matrix_elements);
+        CHECK(plan.selection_is_partial);
+        const auto preview = plan_dataset_preview(info);
+        CHECK(preview.selection.count[0] == 1);
+        CHECK(preview.selection.count[1] == cfg.list_elements);
+        CHECK(preview.expected_elements == cfg.list_elements);
+        CHECK(preview.selection_is_partial);
+
+        const auto small = make_dataset_info(make_float_type(8), make_simple_space({3, 4}));
+        const auto small_plan = plan_dataset_content(small);
+        CHECK(!small_plan.selection_is_partial);
+        CHECK(small_plan.expected_elements == 12);
+    }
+    // High-dimensional numeric: metadata only in main view.
+    {
+        const auto info = make_dataset_info(make_float_type(4), make_simple_space({3, 4, 5}));
+        const auto plan = plan_dataset_content(info);
+        CHECK(plan.presentation == ContentPresentation::Property);
+        CHECK(plan.pre_state == ReadState::Unsupported);
+        CHECK(!plan.read_allowed);
+        CHECK(plan.note.find("高维") != std::string::npos);
+        // Preview still reads a bounded rectangular corner (1x1x5).
+        const auto preview = plan_dataset_preview(info);
+        CHECK(preview.pre_state == ReadState::Success);
+        CHECK(preview.expected_elements == 5);
+        CHECK(preview.selection_is_partial);
+    }
+    // Null dataspace and zero-length dimension are distinct empty states.
+    {
+        const auto nul = plan_dataset_content(make_dataset_info(make_float_type(8), make_null_space()));
+        CHECK(nul.presentation == ContentPresentation::Empty);
+        CHECK(nul.pre_state == ReadState::Empty);
+        CHECK(!nul.read_allowed);
+        const auto zero =
+            plan_dataset_content(make_dataset_info(make_float_type(8), make_simple_space({0, 3})));
+        CHECK(zero.presentation == ContentPresentation::Empty);
+        CHECK(zero.pre_state == ReadState::Empty);
+        CHECK(!zero.read_allowed);
+    }
+    // Unsupported type and blocked access policy.
+    {
+        TypeInfo compound;
+        compound.type_class = TypeClass::Compound;
+        compound.size = 12;
+        compound.size_known = true;
+        const auto plan =
+            plan_dataset_content(make_dataset_info(compound, make_simple_space({3})));
+        CHECK(plan.presentation == ContentPresentation::Property);
+        CHECK(plan.pre_state == ReadState::Unsupported);
+        CHECK(!plan.read_allowed);
+
+        auto blocked = make_dataset_info(make_int_type(4, true), make_simple_space({4}));
+        blocked.content_read_blocked = true;
+        blocked.content_block_reason = "虚拟数据集";
+        const auto blocked_plan = plan_dataset_content(blocked);
+        CHECK(blocked_plan.presentation == ContentPresentation::Property);
+        CHECK(blocked_plan.pre_state == ReadState::Blocked);
+        CHECK(blocked_plan.note.find("虚拟") != std::string::npos);
+    }
+    // Strings: scalar vlen, long fixed (over 1 MiB), vlen array, long fixed array.
+    {
+        const auto vlen = make_dataset_info(make_string_type(8, true), make_scalar_space());
+        const auto plan = plan_dataset_content(vlen);
+        CHECK(plan.presentation == ContentPresentation::Text);
+        CHECK(plan.pre_state == ReadState::Success);
+        CHECK(plan.limits.max_vlen_alloc_bytes == cfg.main_vlen_alloc_bytes);
+        const auto preview = plan_dataset_preview(vlen);
+        CHECK(preview.pre_state == ReadState::Success);
+        CHECK(preview.limits.max_vlen_alloc_bytes == cfg.list_vlen_alloc_bytes);
+
+        const auto huge_fixed = make_dataset_info(make_string_type(2u << 20, false), make_scalar_space());
+        const auto huge_plan = plan_dataset_content(huge_fixed);
+        CHECK(huge_plan.presentation == ContentPresentation::Text);
+        CHECK(huge_plan.pre_state == ReadState::OverBudget);
+        CHECK(!huge_plan.read_allowed);
+        const auto huge_preview = plan_dataset_preview(huge_fixed);
+        CHECK(huge_preview.pre_state == ReadState::OverBudget);
+
+        // Larger than the 64 KiB preview budget but within the 1 MiB main text limit.
+        const auto medium_fixed =
+            make_dataset_info(make_string_type(100000, false), make_scalar_space());
+        CHECK(plan_dataset_content(medium_fixed).pre_state == ReadState::Success);
+        CHECK(plan_dataset_preview(medium_fixed).pre_state == ReadState::OverBudget);
+
+        const auto vlen_array = make_dataset_info(make_string_type(8, true), make_simple_space({1000}));
+        const auto arr_plan = plan_dataset_content(vlen_array);
+        CHECK(arr_plan.presentation == ContentPresentation::StringTable);
+        CHECK(arr_plan.selection.count[0] == cfg.main_vlen_string_elements);
+        CHECK(arr_plan.selection_is_partial);
+        const auto small_vlen_array =
+            make_dataset_info(make_string_type(8, true), make_simple_space({3}));
+        CHECK(plan_dataset_preview(small_vlen_array).pre_state == ReadState::Success);
+        CHECK(plan_dataset_preview(small_vlen_array).selection.count[0] == 3);
+
+        const auto fixed_array =
+            make_dataset_info(make_string_type(16, false), make_simple_space({5000}));
+        const auto fixed_plan = plan_dataset_content(fixed_array);
+        CHECK(fixed_plan.presentation == ContentPresentation::StringTable);
+        CHECK(fixed_plan.expected_elements == cfg.main_string_elements);
+        CHECK(fixed_plan.selection_is_partial);
+
+        const auto high_string =
+            make_dataset_info(make_string_type(8, true), make_simple_space({2, 2, 2}));
+        const auto hs_plan = plan_dataset_content(high_string);
+        CHECK(hs_plan.presentation == ContentPresentation::Property);
+        CHECK(hs_plan.pre_state == ReadState::Unsupported);
+    }
+    // Attribute plans: full-read budget rules and explicit VLEN policy.
+    {
+        AttributeInfo fixed_text;
+        fixed_text.name = "unit";
+        fixed_text.type = make_string_type(3, false);
+        fixed_text.space = make_scalar_space();
+        const auto preview = plan_attribute_content(fixed_text, false);
+        CHECK(preview.pre_state == ReadState::Success);
+        CHECK(preview.presentation == ContentPresentation::Text);
+        CHECK(preview.read_allowed);
+        const auto detail = plan_attribute_content(fixed_text, true);
+        CHECK(detail.pre_state == ReadState::Success);
+        CHECK(detail.presentation == ContentPresentation::Text);
+
+        AttributeInfo vlen_attr;
+        vlen_attr.name = "long_name";
+        vlen_attr.type = make_string_type(8, true);
+        vlen_attr.space = make_scalar_space();
+        const auto vlen_preview = plan_attribute_content(vlen_attr, false);
+        CHECK(vlen_preview.pre_state == ReadState::NeedsExplicit);
+        CHECK(!vlen_preview.read_allowed);
+        const auto vlen_detail = plan_attribute_content(vlen_attr, true, false);
+        CHECK(vlen_detail.pre_state == ReadState::NeedsExplicit);
+        CHECK(vlen_detail.requires_explicit);
+        const auto vlen_granted = plan_attribute_content(vlen_attr, true, true);
+        CHECK(vlen_granted.pre_state == ReadState::Success);
+        CHECK(vlen_granted.read_allowed);
+        CHECK(vlen_granted.limits.allow_unbounded_vlen);
+        CHECK(vlen_granted.limits.max_elements == cfg.attr_explicit_vlen_elements);
+
+        AttributeInfo vlen_array_attr;
+        vlen_array_attr.name = "tags";
+        vlen_array_attr.type = make_string_type(8, true);
+        vlen_array_attr.space = make_simple_space({100});
+        CHECK(plan_attribute_content(vlen_array_attr, true, true).pre_state == ReadState::OverBudget);
+
+        AttributeInfo huge_attr;
+        huge_attr.name = "blob";
+        huge_attr.type = make_string_type(2u << 20, false);
+        huge_attr.space = make_scalar_space();
+        CHECK(plan_attribute_content(huge_attr, false).pre_state == ReadState::NeedsExplicit);
+        CHECK(plan_attribute_content(huge_attr, true).pre_state == ReadState::OverBudget);
+
+        AttributeInfo small_array;
+        small_array.name = "limits";
+        small_array.type = make_float_type(8);
+        small_array.space = make_simple_space({2});
+        CHECK(plan_attribute_content(small_array, false).pre_state == ReadState::Success);
+        const auto arr_detail = plan_attribute_content(small_array, true);
+        CHECK(arr_detail.pre_state == ReadState::Success);
+        CHECK(arr_detail.presentation == ContentPresentation::NumericTable);
+
+        AttributeInfo nine_elements;
+        nine_elements.name = "vals";
+        nine_elements.type = make_float_type(8);
+        nine_elements.space = make_simple_space({9});
+        CHECK(plan_attribute_content(nine_elements, false).pre_state == ReadState::NeedsExplicit);
+        CHECK(plan_attribute_content(nine_elements, true).pre_state == ReadState::Success);
+
+        AttributeInfo too_many;
+        too_many.name = "many";
+        too_many.type = make_float_type(8);
+        too_many.space = make_simple_space({cfg.attr_explicit_elements + 1});
+        CHECK(plan_attribute_content(too_many, true).pre_state == ReadState::OverBudget);
+
+        AttributeInfo high_attr;
+        high_attr.name = "grid";
+        high_attr.type = make_float_type(8);
+        high_attr.space = make_simple_space({1, 1, 2});
+        const auto high_plan = plan_attribute_content(high_attr, true);
+        CHECK(high_plan.pre_state == ReadState::Unsupported);
+        CHECK(high_plan.presentation == ContentPresentation::Property);
+    }
+    // Preview value construction: partial numeric arrays and string arrays.
+    {
+        DataRead read;
+        read.state = ReadState::Success;
+        read.scalar_space = false;
+        read.selection_is_full = false;
+        read.data.kind = ValueKind::Int64;
+        read.data.i64 = {1, 2, 3, 4, 5, 6, 7, 8};
+        read.data.selection_dims = {8};
+        SpaceInfo space = make_simple_space({100});
+        TypeInfo type = make_int_type(8, true);
+        const auto preview = make_value_preview(type, space, read);
+        CHECK(preview.kind == PreviewKind::NumericArray);
+        CHECK(preview.truncated);
+        CHECK(!preview.has_full_value);
+        CHECK(preview.has_value_for_copy);
+        CHECK(preview.text.find("…") != std::string::npos);
+
+        DataRead complete = read;
+        complete.selection_is_full = true;
+        const auto complete_preview = make_value_preview(type, space, complete);
+        CHECK(!complete_preview.truncated);
+        CHECK(complete_preview.has_full_value);
+        CHECK_TEXT(complete_preview.full_value, "1, 2, 3, 4, 5, 6, 7, 8");
+
+        DataRead text_read;
+        text_read.state = ReadState::Success;
+        text_read.scalar_space = true;
+        text_read.data.kind = ValueKind::String;
+        text_read.data.strings = {"hello world"};
+        const auto text_preview =
+            make_value_preview(make_string_type(0, true), make_scalar_space(), text_read);
+        CHECK(text_preview.kind == PreviewKind::Text);
+        CHECK_TEXT(text_preview.text, "hello world");
+        CHECK(text_preview.has_full_value);
+        CHECK_TEXT(text_preview.full_value, "hello world");
+    }
+}
+
+void create_medium_vlen_file(const std::string &path, size_t length) {
+    hid_t file = H5Fcreate(path.c_str(), H5F_ACC_TRUNC, H5P_DEFAULT, H5P_DEFAULT);
+    CHECK(file >= 0);
+    if (file < 0) return;
+    hid_t type = H5Tcopy(H5T_C_S1);
+    H5Tset_size(type, H5T_VARIABLE);
+    H5Tset_cset(type, H5T_CSET_UTF8);
+    hid_t space = H5Screate(H5S_SCALAR);
+    hid_t dset = H5Dcreate2(file, "medium_vlen", type, space, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+    CHECK(dset >= 0);
+    std::string payload(length, 'v');
+    const char *ptr = payload.c_str();
+    CHECK(H5Dwrite(dset, type, H5S_ALL, H5S_ALL, H5P_DEFAULT, &ptr) >= 0);
+    H5Dclose(dset);
+    H5Sclose(space);
+    H5Tclose(type);
+    H5Fclose(file);
+}
+
+void test_session_cache_retry_after_preview_budget() {
+    using namespace h5b::core;
+    using namespace h5b::doc;
+    using namespace h5b::viewer;
+    const std::string path = "/tmp/h5b_medium_vlen_test.h5";
+    const size_t length = 200000; // > 64 KiB preview budget, < 1 MiB main budget
+    create_medium_vlen_file(path, length);
+    {
+        auto opened = FileSession::open(path);
+        CHECK(opened.ok());
+        if (opened.ok()) {
+            auto session = opened.take();
+            CHECK(session->current_listing() != nullptr);
+            if (session->current_listing()) {
+                const auto *entry = find_entry(*session->current_listing(), "medium_vlen");
+                CHECK(entry != nullptr && entry->dataset);
+                if (entry) {
+                    // Preview under the small preview budget fails with OverBudget.
+                    const auto preview = session->preview_for_entry(*entry, true);
+                    CHECK(preview.kind == PreviewKind::OverBudget);
+                    CHECK(preview.detail.find("65536") != std::string::npos);
+                }
+            }
+            std::string error;
+            CHECK(session->navigate_to_path("/medium_vlen", error));
+            const auto &view = session->dataset_view();
+            CHECK(view != nullptr);
+            if (view) {
+                CHECK(view->plan.presentation == ContentPresentation::Text);
+                CHECK(view->read_attempted);
+                CHECK(view->error.empty());
+                CHECK(view->read.state == ReadState::Success);
+                if (!view->read.data.strings.empty()) {
+                    CHECK_U64(view->read.data.strings[0].size(), length);
+                } else {
+                    CHECK(false);
+                }
+            }
+            // The cached preview is refreshed from the successful main read.
+            const auto location_preview = session->preview_for_location(true);
+            CHECK(location_preview.kind == PreviewKind::Text);
+            CHECK(location_preview.has_full_value);
+            CHECK_U64(location_preview.full_value.size(), length);
+        }
+    }
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+} // namespace
+
+int main() {
+    std::cout << "HDF5 " << h5b::core::hdf5_version_string() << " core tests\n";
+    std::vector<std::pair<std::string, std::string>> snapshots;
+    for (const char *name : {"basic.h5", "types.h5", "containers.h5", "special.h5",
+                             "vds_source.h5"}) {
+        const std::string path = sample_path(name);
+        snapshots.emplace_back(path, read_whole_file(path));
+    }
+    test_paths();
+    test_text_and_format();
+    test_open_errors();
+    test_basic_file();
+    test_types_file();
+    test_containers_file();
+    test_special_file();
+    test_session();
+    test_session_cycles_and_autopreview();
+    test_content_plans();
+    test_session_cache_retry_after_preview_budget();
+    test_files_remain_readonly(snapshots);
+    std::error_code ec;
+    std::filesystem::remove("/tmp/h5b_test_not_hdf5.txt", ec);
+    std::cout << (g_failures == 0 ? "PASSED " : "FAILED ") << g_checks << " checks, "
+              << g_failures << " failures\n";
+    return g_failures == 0 ? 0 : 1;
+}

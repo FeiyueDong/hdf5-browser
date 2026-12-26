@@ -1,0 +1,25 @@
+# xmake build artifacts and local configuration
+/build/
+/.xmake/
+/.xmake-global/
+*.o
+*.obj
+*.pdb
+*.ilk
+*.swp
+*.swo
+*~
+
+# Generated large/manual samples (small committed samples live in tests/samples)
+/tests/samples-large/
+/scripts/gen_special_samples
+/tests/samples/gen_special_samples
+__pycache__/
+*.pyc
+
+# Editor / OS files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+compile_commands.json

@@ -1,0 +1,279 @@
+#include "core/types.hpp"
+
+#include "core/error.hpp"
+#include "core/handle.hpp"
+
+#include <algorithm>
+#include <limits>
+#include <utility>
+
+namespace h5b::core {
+namespace {
+
+constexpr int kMaxTypeDepth = 24;
+
+ByteOrder map_order(H5T_order_t order) {
+    switch (order) {
+        case H5T_ORDER_LE: return ByteOrder::Little;
+        case H5T_ORDER_BE: return ByteOrder::Big;
+        case H5T_ORDER_VAX: return ByteOrder::Vax;
+        case H5T_ORDER_MIXED: return ByteOrder::Mixed;
+        case H5T_ORDER_NONE: return ByteOrder::None;
+        default: return ByteOrder::Unknown;
+    }
+}
+
+StringPad map_strpad(H5T_str_t pad) {
+    switch (pad) {
+        case H5T_STR_NULLTERM: return StringPad::NullTerm;
+        case H5T_STR_NULLPAD: return StringPad::NullPad;
+        case H5T_STR_SPACEPAD: return StringPad::SpacePad;
+        default: return StringPad::Unknown;
+    }
+}
+
+StringCset map_cset(H5T_cset_t cset) {
+    switch (cset) {
+        case H5T_CSET_ASCII: return StringCset::Ascii;
+        case H5T_CSET_UTF8: return StringCset::Utf8;
+        default:
+            if (cset >= H5T_CSET_RESERVED_2 && cset <= H5T_CSET_RESERVED_15)
+                return StringCset::Other;
+            return StringCset::Unknown;
+    }
+}
+
+IntSign map_sign(H5T_sign_t sign) {
+    switch (sign) {
+        case H5T_SGN_NONE: return IntSign::Unsigned;
+        case H5T_SGN_2: return IntSign::Signed;
+        default: return IntSign::Unknown;
+    }
+}
+
+TypeClass map_class(H5T_class_t cls) {
+    switch (cls) {
+        case H5T_INTEGER: return TypeClass::Integer;
+        case H5T_FLOAT: return TypeClass::Float;
+        case H5T_TIME: return TypeClass::Time;
+        case H5T_STRING: return TypeClass::String;
+        case H5T_BITFIELD: return TypeClass::Bitfield;
+        case H5T_OPAQUE: return TypeClass::Opaque;
+        case H5T_COMPOUND: return TypeClass::Compound;
+        case H5T_REFERENCE: return TypeClass::Reference;
+        case H5T_ENUM: return TypeClass::Enum;
+        case H5T_VLEN: return TypeClass::Vlen;
+        case H5T_ARRAY: return TypeClass::Array;
+#if H5_VERSION_GE(2, 0, 0)
+        case H5T_COMPLEX: return TypeClass::Complex;
+#endif
+        default: return TypeClass::Unknown;
+    }
+}
+
+TypeInfo build_type(hid_t type_id, int depth) {
+    TypeInfo info;
+    if (depth > kMaxTypeDepth) {
+        info.truncated = true;
+        return info;
+    }
+    H5T_class_t cls = H5Tget_class(type_id);
+    info.raw_class = static_cast<int>(cls);
+    info.type_class = map_class(cls);
+    if (cls == H5T_NO_CLASS) {
+        info.type_class = TypeClass::Unknown;
+        return info;
+    }
+
+    const hsize_t size = H5Tget_size(type_id);
+    if (size != 0 || cls == H5T_STRING) {
+        // H5Tget_size returns 0 on error; zero-sized HDF5 types are invalid.
+        if (size != 0) {
+            info.size = static_cast<size_t>(size);
+            info.size_known = true;
+        }
+    }
+
+    switch (cls) {
+        case H5T_INTEGER: {
+            info.order = map_order(H5Tget_order(type_id));
+            info.precision = H5Tget_precision(type_id);
+            const int offset = H5Tget_offset(type_id);
+            if (offset >= 0) info.bit_offset = static_cast<size_t>(offset);
+            info.sign = map_sign(H5Tget_sign(type_id));
+            break;
+        }
+        case H5T_FLOAT: {
+            info.order = map_order(H5Tget_order(type_id));
+            info.precision = H5Tget_precision(type_id);
+            const int offset = H5Tget_offset(type_id);
+            if (offset >= 0) info.bit_offset = static_cast<size_t>(offset);
+            break;
+        }
+        case H5T_STRING: {
+            const htri_t vlen = H5Tis_variable_str(type_id);
+            info.variable_length = vlen > 0;
+            info.str_pad = map_strpad(H5Tget_strpad(type_id));
+            info.cset = map_cset(H5Tget_cset(type_id));
+            break;
+        }
+        case H5T_BITFIELD: {
+            info.order = map_order(H5Tget_order(type_id));
+            info.precision = H5Tget_precision(type_id);
+            const int offset = H5Tget_offset(type_id);
+            if (offset >= 0) info.bit_offset = static_cast<size_t>(offset);
+            break;
+        }
+        case H5T_OPAQUE: {
+            const char *tag = H5Tget_tag(type_id);
+            if (tag) {
+                info.opaque_tag_known = true;
+                info.opaque_tag = tag;
+                H5free_memory(const_cast<char *>(tag));
+            }
+            break;
+        }
+        case H5T_ENUM: {
+            DatatypeHandle super(H5Tget_super(type_id));
+            if (super) info.super = std::make_shared<TypeInfo>(build_type(super.get(), depth + 1));
+            const int count = H5Tget_nmembers(type_id);
+            TypeInfo base;
+            if (info.super) base = *info.super;
+            const size_t value_size =
+                base.size_known && base.size > 0 ? base.size : (info.size_known ? info.size : 0);
+            if (count > 0) {
+                info.enum_members.reserve(static_cast<size_t>(count));
+                for (int i = 0; i < count; ++i) {
+                    EnumMember member;
+                    char *raw_name = H5Tget_member_name(type_id, static_cast<unsigned>(i));
+                    if (raw_name) {
+                        member.name = raw_name;
+                        H5free_memory(raw_name);
+                    }
+                    if (value_size > 0) {
+                        member.raw_value.assign(value_size, 0);
+                        if (H5Tget_member_value(type_id, static_cast<unsigned>(i),
+                                               member.raw_value.data()) < 0) {
+                            member.raw_value.clear();
+                        }
+                    }
+                    info.enum_members.push_back(std::move(member));
+                }
+            }
+            break;
+        }
+        case H5T_COMPOUND: {
+            const int count = H5Tget_nmembers(type_id);
+            if (count > 0) {
+                info.members.reserve(static_cast<size_t>(count));
+                for (int i = 0; i < count; ++i) {
+                    TypeMember member;
+                    char *raw_name = H5Tget_member_name(type_id, static_cast<unsigned>(i));
+                    if (raw_name) {
+                        member.name = raw_name;
+                        H5free_memory(raw_name);
+                    }
+                    member.offset = H5Tget_member_offset(type_id, static_cast<unsigned>(i));
+                    DatatypeHandle member_type(H5Tget_member_type(type_id, static_cast<unsigned>(i)));
+                    if (member_type) {
+                        member.type =
+                            std::make_shared<TypeInfo>(build_type(member_type.get(), depth + 1));
+                    } else {
+                        member.type = std::make_shared<TypeInfo>();
+                    }
+                    info.members.push_back(std::move(member));
+                }
+            }
+            break;
+        }
+        case H5T_ARRAY: {
+            DatatypeHandle super(H5Tget_super(type_id));
+            if (super) info.super = std::make_shared<TypeInfo>(build_type(super.get(), depth + 1));
+            const int ndims = H5Tget_array_ndims(type_id);
+            if (ndims > 0 && ndims <= H5S_MAX_RANK) {
+                std::vector<hsize_t> dims(static_cast<size_t>(ndims), 0);
+                if (H5Tget_array_dims2(type_id, dims.data()) >= 0) {
+                    info.array_dims.reserve(dims.size());
+                    for (hsize_t dim : dims) info.array_dims.push_back(static_cast<uint64_t>(dim));
+                }
+            }
+            break;
+        }
+        case H5T_VLEN: {
+            info.variable_length = true;
+            DatatypeHandle super(H5Tget_super(type_id));
+            if (super) info.super = std::make_shared<TypeInfo>(build_type(super.get(), depth + 1));
+            break;
+        }
+        default:
+            break;
+    }
+    return info;
+}
+
+} // namespace
+
+TypeInfo describe_type_id(hid_t type_id) {
+    ensure_hdf5_initialized();
+    if (type_id < 0) return {};
+    return build_type(type_id, 0);
+}
+
+std::optional<ValueKind> supported_value_kind(const TypeInfo &type) {
+    if (type.truncated) return std::nullopt;
+    switch (type.type_class) {
+        case TypeClass::Integer: {
+            if (!type.size_known || type.bit_offset != 0) return std::nullopt;
+            if (type.size != 1 && type.size != 2 && type.size != 4 && type.size != 8)
+                return std::nullopt;
+            if (type.precision != type.size * 8) return std::nullopt;
+            if (type.order != ByteOrder::Little && type.order != ByteOrder::Big)
+                return std::nullopt;
+            if (type.sign != IntSign::Signed && type.sign != IntSign::Unsigned)
+                return std::nullopt;
+            return type.sign == IntSign::Signed ? ValueKind::Int64 : ValueKind::UInt64;
+        }
+        case TypeClass::Float: {
+            if (!type.size_known || type.bit_offset != 0) return std::nullopt;
+            if (type.order != ByteOrder::Little && type.order != ByteOrder::Big)
+                return std::nullopt;
+            if (type.size == 4 && type.precision == 32) return ValueKind::Float32;
+            if (type.size == 8 && type.precision == 64) return ValueKind::Float64;
+            return std::nullopt;
+        }
+        case TypeClass::String: {
+            if (type.cset != StringCset::Ascii && type.cset != StringCset::Utf8)
+                return std::nullopt;
+            if (type.variable_length) return ValueKind::String;
+            if (!type.size_known || type.size == 0) return std::nullopt;
+            if (type.str_pad == StringPad::Unknown) return std::nullopt;
+            return ValueKind::String;
+        }
+        default:
+            return std::nullopt;
+    }
+}
+
+bool type_is_variable_size(const TypeInfo &type) {
+    if (type.variable_length) return true;
+    if (type.type_class == TypeClass::Vlen) return true;
+    if (type.super && type_is_variable_size(*type.super)) return true;
+    for (const auto &member : type.members) {
+        if (member.type && type_is_variable_size(*member.type)) return true;
+    }
+    return false;
+}
+
+bool type_has_fixed_size(const TypeInfo &type) {
+    if (!type.size_known || type.size == 0) return false;
+    if (type_is_variable_size(type)) return false;
+    return true;
+}
+
+bool checked_mul_u64(uint64_t a, uint64_t b, uint64_t &out) {
+    if (a != 0 && b > std::numeric_limits<uint64_t>::max() / a) return false;
+    out = a * b;
+    return true;
+}
+
+} // namespace h5b::core

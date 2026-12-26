@@ -1,0 +1,209 @@
+#pragma once
+
+#include "core/file.hpp"
+#include "core/model.hpp"
+#include "viewer/content.hpp"
+
+#include <list>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace h5b::doc {
+
+struct Location {
+    std::string path;
+    core::ObjectKind kind = core::ObjectKind::Group;
+    std::string name;
+};
+
+struct HistoryEntry {
+    Location location;
+    std::string selection_path;
+    std::string filter;
+};
+
+enum class GroupSortMode { KindThenName, NameAscending, NameDescending };
+
+struct TreeNodeState {
+    bool expanded = false;
+    bool loaded = false;
+    std::shared_ptr<core::GroupListing> listing;
+    std::string error;
+};
+
+struct AttributeState {
+    bool loaded = false;
+    bool failed = false;
+    std::string error;
+    core::AttributeList list;
+};
+
+struct ReadCacheEntry {
+    bool result_ok = false;
+    core::DataRead read;
+    std::string error;
+    uint64_t bytes = 0;
+    uint64_t stamp = 0;
+};
+
+struct DatasetViewState {
+    std::shared_ptr<core::DatasetInfo> info;
+    viewer::ContentPlan plan;
+    bool read_attempted = false;
+    core::DataRead read;
+    std::string error;
+};
+
+// Result of filtering and sorting a group listing. Pointers remain valid while
+// the owning GroupListing is alive.
+std::vector<const core::ObjectEntry *> filter_and_sort_entries(
+    const core::GroupListing &listing, const std::string &filter, GroupSortMode mode);
+
+// One independent HDF5 file tab: owns the read-only File session, navigation
+// location/history, selection, tree state, bounded caches and lazy previews.
+class FileSession {
+public:
+    static core::Result<std::unique_ptr<FileSession>> open(const std::string &path);
+
+    FileSession(FileSession &&) = delete;
+    FileSession &operator=(FileSession &&) = delete;
+    FileSession(const FileSession &) = delete;
+    FileSession &operator=(const FileSession &) = delete;
+    ~FileSession();
+
+    int id() const { return id_; }
+    const std::string &file_path() const { return file_path_; }
+    const std::string &display_name() const { return display_name_; }
+    const core::File &file() const { return *file_; }
+
+    const Location &location() const { return location_; }
+    const std::vector<HistoryEntry> &history() const { return history_; }
+    size_t history_index() const { return history_index_; }
+    bool can_go_back() const { return history_index_ > 0; }
+    bool can_go_forward() const { return history_index_ + 1 < history_.size(); }
+    bool can_go_up() const;
+
+    // Navigation. Failures keep the current location and selection intact.
+    bool navigate_to_path(const std::string &raw_path, std::string &error);
+    bool go_back(std::string &error);
+    bool go_forward(std::string &error);
+    bool go_up(std::string &error);
+    bool refresh_location(std::string &error);
+
+    // Selection inside the current Group.
+    bool select_entry(const std::string &path, std::string &error);
+    void clear_selection();
+    const std::string &selection_path() const { return selection_path_; }
+    const core::ObjectEntry *selected_entry() const;
+
+    void set_filter(const std::string &filter);
+    const std::string &filter() const { return filter_; }
+    void set_sort_mode(GroupSortMode mode) { sort_mode_ = mode; }
+    GroupSortMode sort_mode() const { return sort_mode_; }
+
+    const std::shared_ptr<core::GroupListing> &current_listing() const {
+        return current_listing_;
+    }
+    const core::ObjectDescription &current_description() const { return current_description_; }
+    const std::shared_ptr<DatasetViewState> &dataset_view() const { return dataset_view_; }
+
+    // Listing cache (used by the navigation tree).
+    std::shared_ptr<core::GroupListing> find_cached_listing(const std::string &path) const;
+    std::shared_ptr<core::GroupListing> load_listing(const std::string &path, std::string &error);
+
+    // Navigation tree state.
+    const std::unordered_map<std::string, TreeNodeState> &tree_nodes() const {
+        return tree_nodes_;
+    }
+    TreeNodeState *find_tree_node(const std::string &path);
+    void toggle_tree_node(const std::string &path);
+    void ensure_tree_children(const std::string &path);
+    void sync_tree_to_location();
+
+    // Bounded previews. `on_demand` bypasses per-frame automatic budgets.
+    void begin_ui_frame();
+    viewer::ObjectPreview preview_for_entry(const core::ObjectEntry &entry, bool on_demand);
+    viewer::ObjectPreview preview_for_location(bool on_demand);
+    viewer::ObjectPreview preview_for_dataset_info(const std::string &path,
+                                                   const std::shared_ptr<core::DatasetInfo> &info,
+                                                   bool on_demand);
+
+    // Attributes of an object (cached metadata).
+    const AttributeState &ensure_attributes(const std::string &object_path);
+    viewer::ObjectPreview attribute_preview(const std::string &object_path,
+                                            const core::AttributeInfo &attr, bool on_demand);
+
+    // Cached data reads. Entries remain valid until evicted by later reads.
+    const ReadCacheEntry &read_dataset_cached(const std::string &path,
+                                              const core::DataSelection &selection,
+                                              const core::ReadLimits &limits);
+    const ReadCacheEntry &read_attribute_cached(const std::string &object_path,
+                                                const std::string &attribute_name,
+                                                const core::ReadLimits &limits);
+
+private:
+    FileSession(std::unique_ptr<core::File> file, std::string file_path,
+                std::string display_name, int id);
+
+    bool initialize(std::string &error);
+    bool apply_location(const Location &location, const HistoryEntry *entry, std::string &error);
+    bool commit_new_location(const Location &location, std::string &error);
+    std::shared_ptr<DatasetViewState> prepare_dataset_view(
+        const std::shared_ptr<core::DatasetInfo> &info, const std::string &path);
+    viewer::ObjectPreview build_preview_for_entry(const core::ObjectEntry &entry, bool on_demand);
+    viewer::ObjectPreview compute_dataset_preview(const std::string &path,
+                                                  const std::shared_ptr<core::DatasetInfo> &info,
+                                                  bool on_demand);
+    void put_listing_cache(const std::string &path, std::shared_ptr<core::GroupListing> listing);
+    void put_preview_cache(const std::string &key, const viewer::ObjectPreview &preview);
+    bool find_entry(const std::string &path, const core::ObjectEntry *&out) const;
+    bool can_spend_auto_preview_bytes(uint64_t estimate) const;
+    void spend_auto_preview(uint64_t bytes);
+    bool can_spend_auto_attribute_bytes(uint64_t estimate) const;
+    void spend_auto_attribute(uint64_t bytes);
+    const ReadCacheEntry &store_read_cache(const std::string &store_key, ReadCacheEntry entry);
+    void evict_read_cache(const std::string &protected_key);
+
+    int id_ = 0;
+    std::unique_ptr<core::File> file_;
+    std::string file_path_;
+    std::string display_name_;
+
+    Location location_;
+    std::vector<HistoryEntry> history_;
+    size_t history_index_ = 0;
+    std::string selection_path_;
+    std::string filter_;
+    GroupSortMode sort_mode_ = GroupSortMode::KindThenName;
+
+    std::shared_ptr<core::GroupListing> current_listing_;
+    core::ObjectDescription current_description_;
+    std::shared_ptr<DatasetViewState> dataset_view_;
+
+    // Listing cache (small LRU).
+    std::unordered_map<std::string, std::shared_ptr<core::GroupListing>> listing_cache_;
+    std::list<std::string> listing_lru_;
+    std::unordered_map<std::string, std::shared_ptr<DatasetViewState>> dataset_views_;
+
+    std::unordered_map<std::string, TreeNodeState> tree_nodes_;
+    std::unordered_map<std::string, viewer::ObjectPreview> preview_cache_;
+    std::unordered_map<std::string, viewer::ObjectPreview> attribute_preview_cache_;
+    std::unordered_map<std::string, AttributeState> attribute_states_;
+
+    // Data read cache.
+    std::unordered_map<std::string, ReadCacheEntry> read_cache_;
+    uint64_t read_cache_bytes_ = 0;
+    uint64_t read_cache_stamp_ = 0;
+    static constexpr uint64_t kReadCacheByteLimit = 24ull * 1024 * 1024;
+    static constexpr size_t kReadCacheEntryLimit = 128;
+
+    // Per-frame automatic preview budgets.
+    int frame_auto_previews_ = 0;
+    uint64_t frame_auto_preview_bytes_ = 0;
+    int frame_auto_attributes_ = 0;
+    uint64_t frame_auto_attribute_bytes_ = 0;
+};
+
+} // namespace h5b::doc
