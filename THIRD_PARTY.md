@@ -7,7 +7,7 @@
 | HDF5 C Library | 2.3.1（系统安装，xmake 系统包） | HDF5 文件读取 | 系统开发包 | HDF5 License（BSD-3-Clause 风格）https://www.hdfgroup.org/licenses/ |
 | Dear ImGui | 1.91.9 | GUI 控件与绘图后端接口 | xmake 包 `imgui 1.91.9`（configs: glfw, opengl3） | MIT https://github.com/ocornut/imgui/blob/master/LICENSE.txt |
 | GLFW | 3.4 | 窗口、OpenGL 上下文、事件与拖放 | xmake 依赖包（由 imgui 的 glfw 配置引入） | zlib/libpng https://www.glfw.org/license |
-| ImPlot | 0.16（`third_party/implot`，已复制源码） | 为后续阶段预留的绘图库（本阶段未启用绘图功能） | 随仓库提供（取自参考工具仓库；原始项目 MIT） | MIT（见 `third_party/implot/LICENSE.txt`） |
+| ImPlot | 0.16（`third_party/implot`，已复制源码） | H04-1 一维数值曲线绘制与交互（缩放/平移/坐标轴） | 随仓库提供（取自参考工具仓库；原始项目 MIT） | MIT（见 `third_party/implot/LICENSE.txt`） |
 | nativefiledialog-extended (nfd) | 1.4.1 | 原生文件选择对话框 | xmake 本地包定义 `xmake/packages/n/nfd.lua`（GitHub tag v1.4.1） | zlib https://github.com/btzy/nativefiledialog-extended/blob/main/LICENSE |
 | Noto Sans CJK（运行时可选） | 主机已安装版本（Linux 环境为 NotoSansCJK-Regular.ttc） | 中文字体显示 | 运行时从系统字体目录查找，**不随仓库分发** | SIL Open Font License 1.1 |
 

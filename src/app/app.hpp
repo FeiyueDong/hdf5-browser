@@ -54,6 +54,29 @@ struct RangeUiDraft {
     std::vector<std::array<char, kFieldSize>> fixed;
 };
 
+// H04-1 curve controls draft (keyed by session id + dataset path).
+struct PlotUiDraft {
+    static constexpr size_t kFieldSize = RangeUiDraft::kFieldSize;
+    std::string key;
+    std::string error;
+    std::array<char, kFieldSize> start{};
+    std::array<char, kFieldSize> count{};
+};
+
+// Ephemeral UI state for ImPlot axes/fit and hover readout (not persisted).
+struct PlotUiState {
+    std::string key;
+    bool fit_pending = true;
+    bool has_limits = false;
+    double x_min = 0.0;
+    double x_max = 1.0;
+    double y_min = 0.0;
+    double y_max = 1.0;
+    bool hover_valid = false;
+    double hover_x = 0.0;
+    double hover_y = 0.0;
+};
+
 struct App {
     GLFWwindow *window = nullptr;
     bool nfd_ready = false;
@@ -104,6 +127,10 @@ struct App {
 
     // H03 range input draft (keyed by session id + dataset path).
     RangeUiDraft range_draft;
+
+    // H04-1 curve controls + ImPlot view state.
+    PlotUiDraft plot_draft;
+    PlotUiState plot_ui;
 
     // Drag & drop queue filled by the GLFW callback.
     std::vector<std::string> dropped_paths;

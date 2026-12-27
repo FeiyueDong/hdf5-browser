@@ -511,6 +511,8 @@ void App::process_keyboard_shortcuts() {
             if (session->refresh_location(error)) {
                 clear_error();
                 range_draft = RangeUiDraft{}; // dataset range may have reset to defaults
+                plot_draft = PlotUiDraft{};
+                plot_ui = PlotUiState{};
                 set_status("已刷新：" + session->location().path);
             } else {
                 report_error("刷新失败：" + error);

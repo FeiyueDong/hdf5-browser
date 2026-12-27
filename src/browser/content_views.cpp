@@ -1,6 +1,7 @@
 #include "browser/content_views.hpp"
 
 #include "browser/attribute_ui.hpp"
+#include "browser/plot_ui.hpp"
 #include "browser/range_ui.hpp"
 #include "browser/theme.hpp"
 #include "browser/value_views.hpp"
@@ -75,6 +76,13 @@ void draw_dataset_view(app::App &app, doc::FileSession &session) {
         {"属性数量", viewer::format_count(desc.num_attrs)},
     };
     const auto &plan = view->plan;
+    const bool plot_supported = viewer::supports_plot_view(info);
+    draw_dataset_view_mode_switch(app, session, *view);
+    if (plot_supported && view->view_mode == viewer::DatasetViewMode::Curve) {
+        draw_dataset_curve_view(app, session);
+        ImGui::PopID();
+        return;
+    }
 
     const std::string view_key = "s" + std::to_string(session.id()) + "|ds|" + desc.path;
     if (view->range.kind != viewer::RangeViewKind::None) {

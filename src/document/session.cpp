@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <filesystem>
 #include <limits>
 
@@ -239,11 +240,39 @@ std::shared_ptr<core::GroupListing> FileSession::load_listing(const std::string 
     return listing;
 }
 
+void FileSession::touch_dataset_view_lru(const std::string &path) {
+    dataset_view_lru_.remove(path);
+    dataset_view_lru_.push_front(path);
+}
+
+void FileSession::erase_dataset_view(const std::string &path) {
+    dataset_views_.erase(path);
+    dataset_view_lru_.remove(path);
+}
+
+void FileSession::evict_dataset_views(const std::string &protected_path) {
+    while (dataset_views_.size() > kDatasetViewEntryLimit) {
+        auto victim = dataset_view_lru_.end();
+        for (auto it = dataset_view_lru_.rbegin(); it != dataset_view_lru_.rend(); ++it) {
+            if (*it == protected_path || *it == location_.path) continue;
+            victim = std::prev(it.base());
+            break;
+        }
+        if (victim == dataset_view_lru_.end()) break;
+        const std::string victim_path = *victim;
+        dataset_view_lru_.erase(victim);
+        dataset_views_.erase(victim_path);
+    }
+}
+
 std::shared_ptr<DatasetViewState> FileSession::prepare_dataset_view(
     const std::shared_ptr<core::DatasetInfo> &info, const std::string &path) {
     if (info) {
         const auto cached = dataset_views_.find(path);
-        if (cached != dataset_views_.end()) return cached->second;
+        if (cached != dataset_views_.end()) {
+            touch_dataset_view_lru(path);
+            return cached->second;
+        }
     }
     auto view = std::make_shared<DatasetViewState>();
     view->info = info;
@@ -285,8 +314,9 @@ std::shared_ptr<DatasetViewState> FileSession::prepare_dataset_view(
         }
         put_preview_cache(path, refreshed);
     }
-    if (dataset_views_.size() >= 16) dataset_views_.clear();
     dataset_views_[path] = view;
+    touch_dataset_view_lru(path);
+    evict_dataset_views(path);
     return view;
 }
 
@@ -470,7 +500,8 @@ void FileSession::invalidate_object_caches(const std::string &path) {
             ++it;
         }
     }
-    dataset_views_.erase(path);
+    erase_dataset_view(path);
+    invalidate_plot_caches_for_path(path);
     invalidate_attribute_caches(path);
 }
 
@@ -518,6 +549,12 @@ void FileSession::invalidate_group_refresh(const std::string &root) {
         else
             ++it;
     }
+    for (auto it = dataset_view_lru_.begin(); it != dataset_view_lru_.end();) {
+        if (path_in_scope(*it, root, true))
+            it = dataset_view_lru_.erase(it);
+        else
+            ++it;
+    }
     for (auto it = attribute_states_.begin(); it != attribute_states_.end();) {
         if (path_in_scope(it->first, root, true))
             it = attribute_states_.erase(it);
@@ -529,6 +566,16 @@ void FileSession::invalidate_group_refresh(const std::string &root) {
             it = attribute_preview_cache_.erase(it);
         else
             ++it;
+    }
+    for (auto it = plot_cache_.begin(); it != plot_cache_.end();) {
+        if (path_in_scope(it->second.object_path, root, true)) {
+            plot_cache_bytes_ = plot_cache_bytes_ >= it->second.bytes
+                                    ? plot_cache_bytes_ - it->second.bytes
+                                    : 0;
+            it = plot_cache_.erase(it);
+        } else {
+            ++it;
+        }
     }
 }
 
@@ -645,6 +692,165 @@ bool FileSession::set_dataset_range(const viewer::RangeViewState &requested,
         return false;
     }
     return true;
+}
+
+bool FileSession::set_dataset_view_mode(viewer::DatasetViewMode mode, std::string &error) {
+    error.clear();
+    if (location_.kind != core::ObjectKind::Dataset || !dataset_view_ || !dataset_view_->info) {
+        error = "当前未打开 Dataset，无法切换表格/曲线视图。";
+        return false;
+    }
+    if (mode == viewer::DatasetViewMode::Curve && !viewer::supports_plot_view(*dataset_view_->info)) {
+        error = "当前 Dataset 不支持曲线视图（仅 Rank = 1 的标准数值 Dataset 支持）。";
+        return false;
+    }
+    dataset_view_->view_mode = mode;
+    return true;
+}
+
+bool FileSession::set_plot_view_state(const viewer::PlotViewState &requested,
+                                      std::string &error) {
+    error.clear();
+    if (location_.kind != core::ObjectKind::Dataset || !dataset_view_ || !dataset_view_->info) {
+        error = "当前未打开 Dataset，无法设置曲线范围或绘图选项。";
+        return false;
+    }
+    DatasetViewState &view = *dataset_view_;
+    view.plot_state = requested;
+    const viewer::PlotPlan plan = viewer::plan_plot_data(*view.info, requested);
+    if (plan.state != core::ReadState::Success) {
+        error = plan.message.empty() ? "曲线请求无效。" : plan.message;
+        return false;
+    }
+    return true;
+}
+
+const viewer::PlotData *FileSession::ensure_plot_data(std::string &error) {
+    error.clear();
+    if (location_.kind != core::ObjectKind::Dataset || !dataset_view_ || !dataset_view_->info) {
+        error = "当前未打开 Dataset，无法准备曲线数据。";
+        return nullptr;
+    }
+    const DatasetViewState &view = *dataset_view_;
+    const std::string key =
+        "PL|" + std::to_string(location_.path.size()) + ':' + location_.path + '|' +
+        viewer::plot_state_signature(view.plot_state);
+    if (auto hit = plot_cache_.find(key); hit != plot_cache_.end()) {
+        ++stats_.plot_cache_hits;
+        hit->second.stamp = ++plot_cache_stamp_;
+        const viewer::PlotData &data = hit->second.data;
+        if (data.state != core::ReadState::Success) {
+            error = data.message.empty() ? "无法准备绘图数据。" : data.message;
+        }
+        return &data;
+    }
+
+    const viewer::PlotPlan plan =
+        viewer::plan_plot_data(*view.info, view.plot_state);
+    ++stats_.plot_builds;
+    viewer::PlotData data;
+    if (plan.state != core::ReadState::Success) {
+        data.state = plan.state;
+        data.message = plan.message;
+        data.minmax = plan.minmax;
+        data.kind = plan.kind;
+        data.source_start = plan.source_start;
+        data.source_count = plan.source_count;
+        data.range_full = plan.range_full;
+        data.plot_budget = plan.plot_budget;
+    } else {
+        data = compute_plot_data(location_.path, *view.info, view.plot_state, plan);
+    }
+    const PlotCacheEntry &stored = store_plot_cache(key, location_.path, std::move(data));
+    const viewer::PlotData &result = stored.data;
+    if (result.state != core::ReadState::Success) {
+        error = result.message.empty() ? "无法准备绘图数据。" : result.message;
+    }
+    return &result;
+}
+
+viewer::PlotData FileSession::compute_plot_data(const std::string &path,
+                                                const core::DatasetInfo &info,
+                                                const viewer::PlotViewState &state,
+                                                const viewer::PlotPlan &plan) {
+    (void)info;
+    (void)state;
+    using Clock = std::chrono::steady_clock;
+    auto elapsed_ms = [](Clock::time_point a, Clock::time_point b) {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    const auto total_start = Clock::now();
+
+    core::ReadLimits limits;
+    const auto &cfg = viewer::budgets();
+    limits.max_elements = cfg.range_max_elements;
+    limits.max_bytes = cfg.main_read_bytes;
+    limits.max_vlen_alloc_bytes = cfg.main_vlen_alloc_bytes;
+    limits.allow_vlen = false;
+    limits.allow_unbounded_vlen = false;
+
+    viewer::PlotDataBuilder builder(plan, plan.kind);
+    uint64_t read_chunks = 0;
+    uint64_t read_executions = 0;
+    double read_ms = 0.0;
+    double process_ms = 0.0;
+    uint64_t offset = 0;
+    while (offset < plan.source_count) {
+        const uint64_t remaining = plan.source_count - offset;
+        const uint64_t chunk = std::min(plan.chunk_elements, remaining);
+        core::DataSelection selection;
+        selection.start = {plan.source_start + offset};
+        selection.count = {chunk};
+        const uint64_t exec_before = stats_.dataset_read_executions;
+        const auto read_start = Clock::now();
+        const ReadCacheEntry &cached = read_dataset_cached(path, selection, limits);
+        const auto read_end = Clock::now();
+        read_ms += elapsed_ms(read_start, read_end);
+        ++read_chunks;
+        read_executions += stats_.dataset_read_executions - exec_before;
+
+        viewer::PlotData failed;
+        failed.minmax = plan.minmax;
+        failed.kind = plan.kind;
+        failed.source_start = plan.source_start;
+        failed.source_count = plan.source_count;
+        failed.range_full = plan.range_full;
+        failed.plot_budget = plan.plot_budget;
+        failed.read_chunks = read_chunks;
+        failed.read_executions = read_executions;
+        failed.read_ms = read_ms;
+        failed.process_ms = process_ms;
+        failed.total_ms = elapsed_ms(total_start, Clock::now());
+        if (!cached.result_ok) {
+            failed.state = core::ReadState::Error;
+            failed.message = cached.error.empty() ? "读取曲线数据失败。" : cached.error;
+            return failed;
+        }
+        if (cached.read.state != core::ReadState::Success) {
+            failed.state = cached.read.state;
+            failed.message = cached.read.message.empty() ? "读取曲线数据失败。"
+                                                         : cached.read.message;
+            return failed;
+        }
+        const auto process_start = Clock::now();
+        std::string feed_error;
+        if (!builder.feed(cached.read.data, feed_error)) {
+            failed.state = core::ReadState::Error;
+            failed.message = feed_error.empty() ? "处理曲线数据块失败。" : feed_error;
+            return failed;
+        }
+        const auto process_end = Clock::now();
+        process_ms += elapsed_ms(process_start, process_end);
+        offset += chunk;
+    }
+
+    viewer::PlotData built = builder.finish();
+    built.read_chunks = read_chunks;
+    built.read_executions = read_executions;
+    built.read_ms = read_ms;
+    built.process_ms = process_ms;
+    built.total_ms = elapsed_ms(total_start, Clock::now());
+    return built;
 }
 
 bool FileSession::find_entry(const std::string &path, const core::ObjectEntry *&out) const {
@@ -1061,13 +1267,15 @@ const ReadCacheEntry &FileSession::read_dataset_cached(const std::string &path,
     // budgets/explicit-read policy are cached per limit signature so a larger
     // main-view budget can retry after a small preview budget failed.
     const std::string ok_key = base + "|ok";
-    if (const auto ok = read_cache_.find(ok_key); ok != read_cache_.end()) {
+    if (auto ok = read_cache_.find(ok_key); ok != read_cache_.end()) {
         ++stats_.dataset_cache_hits;
+        ok->second.stamp = ++read_cache_stamp_; // strict LRU: hits refresh recency
         return ok->second;
     }
     const std::string fail_key = base + "|lim:" + limits_signature(limits);
-    if (const auto failed = read_cache_.find(fail_key); failed != read_cache_.end()) {
+    if (auto failed = read_cache_.find(fail_key); failed != read_cache_.end()) {
         ++stats_.dataset_cache_hits;
+        failed->second.stamp = ++read_cache_stamp_;
         return failed->second;
     }
 
@@ -1095,13 +1303,15 @@ const ReadCacheEntry &FileSession::read_attribute_cached(const std::string &obje
     ++stats_.attribute_read_requests;
     const std::string base = attribute_cache_key(object_path, attribute_name);
     const std::string ok_key = base + "|ok";
-    if (const auto ok = read_cache_.find(ok_key); ok != read_cache_.end()) {
+    if (auto ok = read_cache_.find(ok_key); ok != read_cache_.end()) {
         ++stats_.attribute_cache_hits;
+        ok->second.stamp = ++read_cache_stamp_;
         return ok->second;
     }
     const std::string fail_key = base + "|lim:" + limits_signature(limits);
-    if (const auto failed = read_cache_.find(fail_key); failed != read_cache_.end()) {
+    if (auto failed = read_cache_.find(fail_key); failed != read_cache_.end()) {
         ++stats_.attribute_cache_hits;
+        failed->second.stamp = ++read_cache_stamp_;
         return failed->second;
     }
 
@@ -1121,6 +1331,63 @@ const ReadCacheEntry &FileSession::read_attribute_cached(const std::string &obje
     const bool success =
         entry.result_ok && entry.read.state == core::ReadState::Success;
     return store_read_cache(success ? ok_key : fail_key, std::move(entry));
+}
+
+// ---------------------------------------------------------------------------
+// Plot cache
+// ---------------------------------------------------------------------------
+
+void FileSession::invalidate_plot_caches_for_path(const std::string &path) {
+    for (auto it = plot_cache_.begin(); it != plot_cache_.end();) {
+        if (it->second.object_path == path) {
+            plot_cache_bytes_ = plot_cache_bytes_ >= it->second.bytes
+                                    ? plot_cache_bytes_ - it->second.bytes
+                                    : 0;
+            it = plot_cache_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void FileSession::evict_plot_cache(const std::string &protected_key) {
+    while (plot_cache_.size() > kPlotCacheEntryLimit ||
+           plot_cache_bytes_ > kPlotCacheByteLimit) {
+        if (plot_cache_.size() <= 1) break;
+        auto victim = plot_cache_.end();
+        for (auto iter = plot_cache_.begin(); iter != plot_cache_.end(); ++iter) {
+            if (iter->first == protected_key) continue;
+            if (victim == plot_cache_.end() || iter->second.stamp < victim->second.stamp)
+                victim = iter;
+        }
+        if (victim == plot_cache_.end()) break;
+        plot_cache_bytes_ = plot_cache_bytes_ >= victim->second.bytes
+                                ? plot_cache_bytes_ - victim->second.bytes
+                                : 0;
+        plot_cache_.erase(victim);
+        ++stats_.plot_cache_evictions;
+    }
+}
+
+const PlotCacheEntry &FileSession::store_plot_cache(const std::string &key,
+                                                    const std::string &path,
+                                                    viewer::PlotData data) {
+    if (const auto existing = plot_cache_.find(key); existing != plot_cache_.end()) {
+        plot_cache_bytes_ = plot_cache_bytes_ >= existing->second.bytes
+                                ? plot_cache_bytes_ - existing->second.bytes
+                                : 0;
+        plot_cache_.erase(existing);
+    }
+    PlotCacheEntry entry;
+    entry.object_path = path;
+    entry.data = std::move(data);
+    entry.bytes = entry.data.approximate_bytes();
+    entry.stamp = ++plot_cache_stamp_;
+    auto [it, inserted] = plot_cache_.emplace(key, std::move(entry));
+    (void)inserted;
+    plot_cache_bytes_ += it->second.bytes;
+    evict_plot_cache(key);
+    return plot_cache_.find(key)->second;
 }
 
 } // namespace h5b::doc

@@ -21,22 +21,16 @@ using viewer::RangeViewState;
 
 constexpr size_t kFieldSize = app::RangeUiDraft::kFieldSize;
 
-void set_field(std::array<char, kFieldSize> &field, uint64_t value) {
-    field.fill('\0');
-    std::snprintf(field.data(), field.size(), "%llu",
-                  static_cast<unsigned long long>(value));
-}
-
 void fill_draft_fields(app::RangeUiDraft &draft, const RangeViewState &state) {
-    set_field(draft.start_1d, state.start);
-    set_field(draft.row_start, state.row_start);
-    set_field(draft.row_count, state.row_count);
-    set_field(draft.col_start, state.col_start);
-    set_field(draft.col_count, state.col_count);
+    fill_decimal_field(draft.start_1d, state.start);
+    fill_decimal_field(draft.row_start, state.row_start);
+    fill_decimal_field(draft.row_count, state.row_count);
+    fill_decimal_field(draft.col_start, state.col_start);
+    fill_decimal_field(draft.col_count, state.col_count);
     const size_t count = std::max<size_t>(state.rank, state.fixed.size());
     draft.fixed.resize(count);
     for (size_t i = 0; i < count; ++i) {
-        set_field(draft.fixed[i], i < state.fixed.size() ? state.fixed[i] : 0);
+        fill_decimal_field(draft.fixed[i], i < state.fixed.size() ? state.fixed[i] : 0);
     }
 }
 
@@ -51,33 +45,6 @@ void sync_range_draft(app::App &app, doc::FileSession &session,
     }
 }
 
-bool parse_field(const std::array<char, kFieldSize> &field, const std::string &label,
-                 uint64_t &out, std::string &error) {
-    const size_t len = strnlen(field.data(), field.size());
-    if (len == 0) {
-        error = label + "不能为空，请输入非负十进制整数。";
-        return false;
-    }
-    for (size_t i = 0; i < len; ++i) {
-        const char c = field[i];
-        if (c < '0' || c > '9') {
-            error = label + "只接受非负十进制整数（拒绝负数、符号、空格和小数）。";
-            return false;
-        }
-    }
-    uint64_t value = 0;
-    const auto result = std::from_chars(field.data(), field.data() + len, value, 10);
-    if (result.ec == std::errc::result_out_of_range) {
-        error = label + "超出 64 位无符号整数范围。";
-        return false;
-    }
-    if (result.ec != std::errc() || result.ptr != field.data() + len) {
-        error = label + "不是有效的非负整数。";
-        return false;
-    }
-    out = value;
-    return true;
-}
 
 bool apply_requested(app::App &app, doc::FileSession &session, doc::DatasetViewState &view,
                      const RangeViewState &requested) {
@@ -99,7 +66,7 @@ bool apply_draft_text_inputs(app::App &app, doc::FileSession &session,
     const core::SpaceInfo &space = view.info->space;
     if (view.range.kind == RangeViewKind::Page1D) {
         uint64_t start = 0;
-        if (!parse_field(app.range_draft.start_1d, "起始索引", start, error)) {
+        if (!parse_decimal_field(app.range_draft.start_1d, "起始索引", start, error)) {
             app.range_draft.error = error;
             return false;
         }
@@ -109,10 +76,10 @@ bool apply_draft_text_inputs(app::App &app, doc::FileSession &session,
         uint64_t row_count = 0;
         uint64_t col_start = 0;
         uint64_t col_count = 0;
-        if (!parse_field(app.range_draft.row_start, "行起始索引", row_start, error) ||
-            !parse_field(app.range_draft.row_count, "读取行数", row_count, error) ||
-            !parse_field(app.range_draft.col_start, "列起始索引", col_start, error) ||
-            !parse_field(app.range_draft.col_count, "读取列数", col_count, error)) {
+        if (!parse_decimal_field(app.range_draft.row_start, "行起始索引", row_start, error) ||
+            !parse_decimal_field(app.range_draft.row_count, "读取行数", row_count, error) ||
+            !parse_decimal_field(app.range_draft.col_start, "列起始索引", col_start, error) ||
+            !parse_decimal_field(app.range_draft.col_count, "读取列数", col_count, error)) {
             app.range_draft.error = error;
             return false;
         }
@@ -135,7 +102,7 @@ bool apply_draft_text_inputs(app::App &app, doc::FileSession &session,
                 }
                 uint64_t value = 0;
                 const std::string label = "维度 " + std::to_string(i) + " 固定索引";
-                if (!parse_field(app.range_draft.fixed[static_cast<size_t>(i)], label, value,
+                if (!parse_decimal_field(app.range_draft.fixed[static_cast<size_t>(i)], label, value,
                                  error)) {
                     app.range_draft.error = error;
                     return false;
@@ -599,6 +566,39 @@ void draw_window_controls(app::App &app, doc::FileSession &session,
 }
 
 } // namespace
+
+void fill_decimal_field(std::array<char, app::RangeUiDraft::kFieldSize> &field, uint64_t value) {
+    field.fill('\0');
+    std::snprintf(field.data(), field.size(), "%llu", static_cast<unsigned long long>(value));
+}
+
+bool parse_decimal_field(const std::array<char, app::RangeUiDraft::kFieldSize> &field,
+                         const std::string &label, uint64_t &out, std::string &error) {
+    const size_t len = strnlen(field.data(), field.size());
+    if (len == 0) {
+        error = label + "不能为空，请输入非负十进制整数。";
+        return false;
+    }
+    for (size_t i = 0; i < len; ++i) {
+        const char c = field[i];
+        if (c < '0' || c > '9') {
+            error = label + "只接受非负十进制整数（拒绝负数、符号、空格和小数）。";
+            return false;
+        }
+    }
+    uint64_t value = 0;
+    const auto result = std::from_chars(field.data(), field.data() + len, value, 10);
+    if (result.ec == std::errc::result_out_of_range) {
+        error = label + "超出 64 位无符号整数范围。";
+        return false;
+    }
+    if (result.ec != std::errc() || result.ptr != field.data() + len) {
+        error = label + "不是有效的非负整数。";
+        return false;
+    }
+    out = value;
+    return true;
+}
 
 void draw_dataset_range_controls(app::App &app, doc::FileSession &session) {
     if (session.location().kind != core::ObjectKind::Dataset) return;

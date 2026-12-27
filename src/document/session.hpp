@@ -3,6 +3,7 @@
 #include "core/file.hpp"
 #include "core/model.hpp"
 #include "viewer/content.hpp"
+#include "viewer/plot_view.hpp"
 #include "viewer/range_view.hpp"
 
 #include <list>
@@ -69,6 +70,17 @@ struct DatasetViewState {
     bool read_attempted = false;
     core::DataRead read;
     std::string error;
+    // H04-1 curve view request state. Prepared plot payloads live in a
+    // separate bounded plot cache, not in the raw read cache.
+    viewer::DatasetViewMode view_mode = viewer::DatasetViewMode::Table;
+    viewer::PlotViewState plot_state;
+};
+
+struct PlotCacheEntry {
+    std::string object_path;
+    viewer::PlotData data;
+    uint64_t bytes = 0;
+    uint64_t stamp = 0;
 };
 
 // Small observability counters for tests / diagnostics (no HDF5/content is
@@ -84,6 +96,9 @@ struct SessionStats {
     uint64_t cache_evictions = 0;
     uint64_t preview_cache_hits = 0;
     uint64_t preview_cache_misses = 0;
+    uint64_t plot_builds = 0;
+    uint64_t plot_cache_hits = 0;
+    uint64_t plot_cache_evictions = 0;
 };
 
 // Result of filtering and sorting a group listing. Pointers remain valid while
@@ -128,6 +143,12 @@ public:
     // invalid / over-budget request the view keeps the requested state and its
     // plan error state (no HDF5 read is performed) and returns false.
     bool set_dataset_range(const viewer::RangeViewState &requested, std::string &error);
+
+    // H04-1 curve view. Mode/request updates never read HDF5; plot data is
+    // built lazily by ensure_plot_data and cached separately from read data.
+    bool set_dataset_view_mode(viewer::DatasetViewMode mode, std::string &error);
+    bool set_plot_view_state(const viewer::PlotViewState &requested, std::string &error);
+    const viewer::PlotData *ensure_plot_data(std::string &error);
 
     const SessionStats &stats() const { return stats_; }
     void reset_stats() { stats_ = SessionStats{}; }
@@ -202,6 +223,9 @@ private:
     void invalidate_group_refresh(const std::string &root);
     void invalidate_object_caches(const std::string &path);
     void invalidate_attribute_caches(const std::string &object_path);
+    void touch_dataset_view_lru(const std::string &path);
+    void erase_dataset_view(const std::string &path);
+    void evict_dataset_views(const std::string &protected_path);
     bool reload_parent_listing_after_object_refresh(const std::string &object_path,
                                                    std::string &error);
     bool can_spend_auto_preview_bytes(uint64_t estimate) const;
@@ -210,6 +234,14 @@ private:
     void spend_auto_attribute(uint64_t bytes);
     const ReadCacheEntry &store_read_cache(const std::string &store_key, ReadCacheEntry entry);
     void evict_read_cache(const std::string &protected_key);
+    const PlotCacheEntry &store_plot_cache(const std::string &key, const std::string &path,
+                                           viewer::PlotData data);
+    void evict_plot_cache(const std::string &protected_key);
+    void invalidate_plot_caches_for_path(const std::string &path);
+    viewer::PlotData compute_plot_data(const std::string &path,
+                                       const core::DatasetInfo &info,
+                                       const viewer::PlotViewState &state,
+                                       const viewer::PlotPlan &plan);
 
     int id_ = 0;
     std::unique_ptr<core::File> file_;
@@ -231,6 +263,8 @@ private:
     std::unordered_map<std::string, std::shared_ptr<core::GroupListing>> listing_cache_;
     std::list<std::string> listing_lru_;
     std::unordered_map<std::string, std::shared_ptr<DatasetViewState>> dataset_views_;
+    std::list<std::string> dataset_view_lru_; // front = most recently used
+    static constexpr size_t kDatasetViewEntryLimit = 64;
 
     std::unordered_map<std::string, TreeNodeState> tree_nodes_;
     std::unordered_map<std::string, PreviewCacheEntry> preview_cache_;
@@ -244,6 +278,13 @@ private:
     uint64_t read_cache_stamp_ = 0;
     static constexpr uint64_t kReadCacheByteLimit = 24ull * 1024 * 1024;
     static constexpr size_t kReadCacheEntryLimit = 128;
+
+    // Prepared plot data cache (separate from raw read cache and bounded).
+    std::unordered_map<std::string, PlotCacheEntry> plot_cache_;
+    uint64_t plot_cache_bytes_ = 0;
+    uint64_t plot_cache_stamp_ = 0;
+    static constexpr uint64_t kPlotCacheByteLimit = 16ull * 1024 * 1024;
+    static constexpr size_t kPlotCacheEntryLimit = 24;
 
     // Per-frame automatic preview budgets.
     int frame_auto_previews_ = 0;

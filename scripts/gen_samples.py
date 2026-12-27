@@ -280,6 +280,134 @@ def write_ranges(path: Path) -> None:
         f.create_dataset("slice_zero_dim", shape=(2, 0, 3), dtype=np.float32)
 
 
+def write_plots(path: Path) -> None:
+    """H04-1 curve view samples: small deterministic datasets for correctness."""
+    with h5py.File(path, "w") as f:
+        f.attrs["kind"] = "plots"
+
+        x = np.arange(10000, dtype=np.float64)
+        # 10k baseline: smooth trend plus periodic component, Float32 storage.
+        small = (np.sin(x * 0.01) * 100.0 + x * 0.002).astype(np.float32)
+        f.create_dataset("plot_small_10k_f32", data=small)
+
+        f.create_dataset(
+            "plot_constant_500_f64",
+            data=np.full(500, 3.5, dtype=np.float64),
+        )
+
+        # Narrow peaks/spikes: coarse sampling easily misses them.
+        peak = np.zeros(2000, dtype=np.float32)
+        peak[123] = 1000.0
+        peak[124] = -800.0
+        peak[501] = 650.0
+        peak[777] = -700.0
+        peak[1999] = 42.0
+        f.create_dataset("plot_peak_2000_f32", data=peak)
+
+        # Abrupt step change.
+        abrupt = np.where(np.arange(1000) < 500, -5, 7).astype(np.int32)
+        f.create_dataset("plot_abrupt_1000_i32", data=abrupt)
+
+        # NaN / +/-Inf values interspersed with finite data.
+        nf = (np.arange(300, dtype=np.float64) * 0.5) - 30.0
+        nf[10] = np.nan
+        nf[20] = np.inf
+        nf[21] = -np.inf
+        nf[50] = np.nan
+        nf[299] = np.inf
+        f.create_dataset("plot_nan_inf_300_f64", data=nf)
+
+        # Entirely non-finite range (finite_count == 0).
+        all_nf = np.full(64, np.nan, dtype=np.float64)
+        all_nf[7] = np.inf
+        all_nf[8] = -np.inf
+        all_nf[9] = np.inf
+        f.create_dataset("plot_all_nonfinite_64_f64", data=all_nf)
+
+        # Integer precision beyond double's exact integer range (2^53).
+        exact = np.int64(1 << 53)
+        prec = np.array(
+            [exact, exact + 1, exact + 2, exact + 3, -exact - 1, -exact - 2, 0, 1],
+            dtype=np.int64,
+        )
+        f.create_dataset("plot_int64_precision_8", data=prec)
+
+        uprec = np.uint64(1 << 63)
+        uprec_data = np.array(
+            [uprec, uprec + 1, uprec + 2, uprec + 3, uprec + 4, uprec + 5],
+            dtype=np.uint64,
+        )
+        f.create_dataset("plot_uint64_large_6", data=uprec_data)
+
+        f.create_dataset("plot_single_point_f64", data=np.array([42.5], dtype=np.float64))
+
+        # Chunked + compressed curve for scan/chunk tests.
+        cx = np.arange(20000, dtype=np.float64)
+        cy = np.cos(cx * 0.002) * 50.0 + np.sin(cx * 0.0007) * 25.0
+        cy[1234] = 900.0
+        cy[18000] = -950.0
+        f.create_dataset(
+            "plot_chunked_gzip_20k_f64",
+            data=cy,
+            chunks=(4096,),
+            compression="gzip",
+            compression_opts=4,
+        )
+
+        f.create_dataset("plot_zero_len", shape=(0,), dtype=np.float32)
+
+
+def write_plots_large(outdir: Path) -> None:
+    """H04-1 large performance samples (not committed; generated with --large)."""
+    outdir.mkdir(parents=True, exist_ok=True)
+    path = outdir / "plots_large.h5"
+    with h5py.File(path, "w") as f:
+        f.attrs["description"] = "H04-1 curve performance samples (not committed)"
+
+        # 180k: typical monitoring series, contiguous Float32 with narrow peaks.
+        x180 = np.arange(180_000, dtype=np.float32)
+        d180 = np.sin(x180 * 0.001) * 100.0 + x180 * np.float32(0.0001)
+        d180[50_000] = 500.0
+        d180[123_456] = -400.0
+        d180[0] = np.nan
+        d180[1] = np.inf
+        d180[2] = -np.inf
+        f.create_dataset("plot_180k_f32", data=d180)
+
+        # 1M: contiguous Float64.
+        x1m = np.arange(1_000_000, dtype=np.float64)
+        d1m = np.sin(x1m * 0.0002) * 1000.0 + np.cos(x1m * 0.000017) * 50.0
+        d1m[250_000] = 5000.0
+        d1m[750_000] = -4500.0
+        f.create_dataset("plot_1m_f64", data=d1m)
+
+        # 1M: chunked + gzip Float32.
+        xc = np.arange(1_000_000, dtype=np.float32)
+        dc = np.sin(xc * 0.0003) * 200.0
+        dc[333_333] = 1500.0
+        f.create_dataset(
+            "plot_1m_chunked_gzip_f32",
+            data=dc,
+            chunks=(65536,),
+            compression="gzip",
+            compression_opts=1,
+        )
+
+        # 2M: contiguous Int32 with step + peaks.
+        x2 = np.arange(2_000_000, dtype=np.int32)
+        d2 = ((x2 % 1000) - 500).astype(np.int32)
+        d2[1_000_000] = 30000
+        d2[1_500_000] = -30000
+        f.create_dataset("plot_2m_i32", data=d2)
+
+        # 10M: stress test, contiguous Float32.
+        x10 = np.arange(10_000_000, dtype=np.float32)
+        d10 = np.sin(x10 * 0.0005) * 100.0
+        d10[5_000_000] = 9000.0
+        f.create_dataset("plot_10m_f32", data=d10)
+    print("wrote", path)
+
+
 def write_large(outdir: Path) -> None:
     outdir.mkdir(parents=True, exist_ok=True)
     path = outdir / "large.h5"
@@ -341,9 +469,11 @@ def main() -> int:
     write_types(samples_dir / "types.h5")
     write_containers(samples_dir / "containers.h5")
     write_ranges(samples_dir / "ranges.h5")
+    write_plots(samples_dir / "plots.h5")
     generate_special(samples_dir)
     if args.large:
         write_large(ROOT / "tests" / "samples-large")
+        write_plots_large(ROOT / "tests" / "samples-large")
     print("samples generated in", samples_dir)
     return 0
 
