@@ -510,6 +510,7 @@ void App::process_keyboard_shortcuts() {
             std::string error;
             if (session->refresh_location(error)) {
                 clear_error();
+                range_draft = RangeUiDraft{}; // dataset range may have reset to defaults
                 set_status("已刷新：" + session->location().path);
             } else {
                 report_error("刷新失败：" + error);

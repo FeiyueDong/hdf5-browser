@@ -4,8 +4,10 @@
 #include "core/space.hpp"
 #include "core/types.hpp"
 #include "document/session.hpp"
+#include "platform/path.hpp"
 #include "viewer/content.hpp"
 #include "viewer/format.hpp"
+#include "viewer/range_view.hpp"
 #include "viewer/text.hpp"
 
 #include <cmath>
@@ -21,6 +23,7 @@
 namespace core = h5b::core;
 namespace viewer = h5b::viewer;
 namespace doc = h5b::doc;
+namespace platform = h5b::platform;
 
 namespace {
 
@@ -89,6 +92,13 @@ std::string sample_path(const std::string &name) { return "tests/samples/" + nam
 core::File open_sample(const std::string &name) {
     auto result = core::File::open_readonly(sample_path(name));
     CHECK_MSG(result.ok(), "cannot open sample " + name + ": " + result.error());
+    if (!result.ok()) std::abort();
+    return result.take();
+}
+
+std::unique_ptr<doc::FileSession> open_session_sample(const std::string &name) {
+    auto result = doc::FileSession::open(sample_path(name));
+    CHECK_MSG(result.ok(), "cannot open session " + name + ": " + result.error());
     if (!result.ok()) std::abort();
     return result.take();
 }
@@ -554,10 +564,24 @@ void test_types_file() {
         CHECK_U64(high.value().dataset->space.rank, 3);
         CHECK_U64(high.value().dataset->space.element_count, 60);
         const viewer::ContentPlan plan = viewer::plan_dataset_content(*high.value().dataset);
-        CHECK(plan.presentation == viewer::ContentPresentation::Property);
-        CHECK(plan.pre_state == ReadState::Unsupported);
+        CHECK(plan.presentation == viewer::ContentPresentation::NumericTable);
+        CHECK(plan.pre_state == ReadState::Success);
+        CHECK(plan.range_kind == viewer::RangeViewKind::SliceND);
+        CHECK(plan.window.is_slice);
+        CHECK(plan.window.rank == 3);
+        CHECK(plan.window.x_axis == 2);
+        CHECK(plan.window.y_axis == 1);
+        CHECK_U64(plan.window.total_rows, 4);
+        CHECK_U64(plan.window.total_cols, 5);
+        CHECK_U64(plan.window.row_count, 4);
+        CHECK_U64(plan.window.col_count, 5);
+        CHECK(plan.selection.count.size() == 3 && plan.selection.count[0] == 1 &&
+              plan.selection.count[1] == 4 && plan.selection.count[2] == 5);
+        CHECK(plan.expected_elements == 20);
+        CHECK(plan.selection_is_partial);
         const viewer::ContentPlan preview_plan = viewer::plan_dataset_preview(*high.value().dataset);
         CHECK(preview_plan.pre_state == ReadState::Success);
+        CHECK(preview_plan.expected_elements == 5);
     }
 
     // Strings.
@@ -1477,29 +1501,39 @@ void test_content_plans() {
         CHECK(plan.selection.empty());
         CHECK(plan.limits.max_elements == 1);
     }
-    // 1D numeric array: prefix of 1024, partial flag.
+    // 1D numeric array: first page (default 1000 elements), partial flag.
     {
         const auto info = make_dataset_info(make_int_type(4, true), make_simple_space({5000}));
         const auto plan = plan_dataset_content(info);
         CHECK(plan.presentation == ContentPresentation::NumericTable);
         CHECK(plan.pre_state == ReadState::Success);
+        CHECK(plan.range_kind == RangeViewKind::Page1D);
         CHECK(plan.selection_is_partial);
-        CHECK(plan.selection.count.size() == 1 && plan.selection.count[0] == cfg.main_1d_elements);
-        CHECK(plan.expected_elements == cfg.main_1d_elements);
+        CHECK(plan.selection.count.size() == 1 &&
+              plan.selection.count[0] == cfg.page_1d_default_elements);
+        CHECK(plan.expected_elements == cfg.page_1d_default_elements);
+        CHECK_U64(plan.window.total_rows, 5000);
+        CHECK_U64(plan.window.row_start, 0);
+        CHECK_U64(plan.window.row_count, cfg.page_1d_default_elements);
         const auto preview = plan_dataset_preview(info);
         CHECK(preview.presentation == ContentPresentation::NumericTable);
         CHECK(preview.selection.count.size() == 1 && preview.selection.count[0] == cfg.list_elements);
         CHECK(preview.limits.max_elements == cfg.list_elements);
         CHECK(preview.selection_is_partial);
     }
-    // 2D matrix: clipped to 64x32; small matrix complete.
+    // 2D matrix: default 100x50 window; small matrix complete.
     {
-        const auto info = make_dataset_info(make_float_type(8), make_simple_space({70, 40}));
+        const auto info = make_dataset_info(make_float_type(8), make_simple_space({300, 200}));
         const auto plan = plan_dataset_content(info);
         CHECK(plan.presentation == ContentPresentation::NumericTable);
-        CHECK(plan.selection.count[0] == cfg.main_matrix_rows);
-        CHECK(plan.selection.count[1] == cfg.main_matrix_cols);
-        CHECK(plan.expected_elements == cfg.main_matrix_elements);
+        CHECK(plan.range_kind == RangeViewKind::Matrix2D);
+        CHECK(plan.pre_state == ReadState::Success);
+        CHECK_U64(plan.window.total_rows, 300);
+        CHECK_U64(plan.window.total_cols, 200);
+        CHECK_U64(plan.selection.count[0], cfg.matrix_default_rows);
+        CHECK_U64(plan.selection.count[1], cfg.matrix_default_cols);
+        CHECK(plan.expected_elements ==
+              static_cast<uint64_t>(cfg.matrix_default_rows) * cfg.matrix_default_cols);
         CHECK(plan.selection_is_partial);
         const auto preview = plan_dataset_preview(info);
         CHECK(preview.selection.count[0] == 1);
@@ -1507,19 +1541,34 @@ void test_content_plans() {
         CHECK(preview.expected_elements == cfg.list_elements);
         CHECK(preview.selection_is_partial);
 
-        const auto small = make_dataset_info(make_float_type(8), make_simple_space({3, 4}));
+        const auto small = make_dataset_info(make_float_type(8), make_simple_space({70, 40}));
         const auto small_plan = plan_dataset_content(small);
         CHECK(!small_plan.selection_is_partial);
-        CHECK(small_plan.expected_elements == 12);
+        CHECK(small_plan.range_kind == RangeViewKind::Matrix2D);
+        CHECK(small_plan.expected_elements == 70 * 40);
+        CHECK_U64(small_plan.window.row_count, 70);
+        CHECK_U64(small_plan.window.col_count, 40);
     }
-    // High-dimensional numeric: metadata only in main view.
+    // High-dimensional numeric: default slice uses last two dimensions.
     {
         const auto info = make_dataset_info(make_float_type(4), make_simple_space({3, 4, 5}));
         const auto plan = plan_dataset_content(info);
-        CHECK(plan.presentation == ContentPresentation::Property);
-        CHECK(plan.pre_state == ReadState::Unsupported);
-        CHECK(!plan.read_allowed);
-        CHECK(plan.note.find("高维") != std::string::npos);
+        CHECK(plan.presentation == ContentPresentation::NumericTable);
+        CHECK(plan.pre_state == ReadState::Success);
+        CHECK(plan.range_kind == RangeViewKind::SliceND);
+        CHECK(plan.window.is_slice);
+        CHECK(plan.window.x_axis == 2);
+        CHECK(plan.window.y_axis == 1);
+        CHECK_U64(plan.window.total_rows, 4);
+        CHECK_U64(plan.window.total_cols, 5);
+        CHECK_U64(plan.window.row_count, 4);
+        CHECK_U64(plan.window.col_count, 5);
+        CHECK(plan.selection.start.size() == 3 && plan.selection.start[0] == 0 &&
+              plan.selection.start[1] == 0 && plan.selection.start[2] == 0);
+        CHECK(plan.selection.count.size() == 3 && plan.selection.count[0] == 1 &&
+              plan.selection.count[1] == 4 && plan.selection.count[2] == 5);
+        CHECK(plan.expected_elements == 20);
+        CHECK(plan.selection_is_partial);
         // Preview still reads a bounded rectangular corner (1x1x5).
         const auto preview = plan_dataset_preview(info);
         CHECK(preview.pre_state == ReadState::Success);
@@ -1786,17 +1835,1248 @@ void test_session_cache_retry_after_preview_budget() {
     std::filesystem::remove(path, ec);
 }
 
+void test_platform_path_helpers() {
+    std::vector<std::string> candidates;
+    std::string error;
+    CHECK(platform::hdf5_file_path_candidates("tests/samples/basic.h5", candidates, error));
+    CHECK(candidates.size() == 1 && candidates[0] == "tests/samples/basic.h5");
+    CHECK(error.empty());
+    candidates.clear();
+    CHECK(!platform::hdf5_file_path_candidates("", candidates, error));
+    CHECK(!error.empty());
+    // Non-ASCII UTF-8 paths are passed through without lossy conversion on POSIX.
+    const std::string chinese_path = "目录/数据 文件.h5";
+    candidates.clear();
+    CHECK(platform::hdf5_file_path_candidates(chinese_path, candidates, error));
+    CHECK(candidates.size() == 1 && candidates[0] == chinese_path);
+
+    char arg0[] = "hdf5_browser";
+    char arg1[] = "/tmp/中文 路径.h5";
+    char *argv[] = {arg0, arg1};
+    std::vector<std::string> args;
+    CHECK(platform::command_line_arguments_utf8(2, argv, args, error));
+    CHECK(args.size() == 2 && args[0] == "hdf5_browser" && args[1] == "/tmp/中文 路径.h5");
+    CHECK(error.empty());
+}
+
+void test_range_model() {
+    using namespace h5b::core;
+    using namespace h5b::viewer;
+
+    // Default states.
+    {
+        const auto info1 = make_dataset_info(make_int_type(4, true), make_simple_space({2501}));
+        const auto state1 = default_range_state(info1);
+        CHECK(state1.kind == RangeViewKind::Page1D);
+        CHECK_U64(state1.page_size, budgets().page_1d_default_elements);
+        CHECK_U64(state1.start, 0);
+
+        const auto info2 = make_dataset_info(make_float_type(8), make_simple_space({300, 200}));
+        const auto state2 = default_range_state(info2);
+        CHECK(state2.kind == RangeViewKind::Matrix2D);
+        CHECK_U64(state2.row_count, budgets().matrix_default_rows);
+        CHECK_U64(state2.col_count, budgets().matrix_default_cols);
+
+        const auto info4 = make_dataset_info(
+            make_float_type(4), make_simple_space({3, 4, 5, 6}));
+        const auto state4 = default_range_state(info4);
+        CHECK(state4.kind == RangeViewKind::SliceND);
+        CHECK(state4.rank == 4);
+        CHECK(state4.x_axis == 3);
+        CHECK(state4.y_axis == 2);
+        CHECK(state4.fixed.size() == 4);
+        CHECK_U64(state4.fixed[0], 0);
+        CHECK_U64(state4.fixed[1], 0);
+        CHECK_U64(state4.row_count, 5);
+        CHECK_U64(state4.col_count, 6);
+
+        // Non-numeric / blocked datasets do not use range view.
+        const auto str_info =
+            make_dataset_info(make_string_type(8, true), make_simple_space({10}));
+        CHECK(default_range_state(str_info).kind == RangeViewKind::None);
+        auto blocked = make_dataset_info(make_int_type(4, true), make_simple_space({10}));
+        blocked.content_read_blocked = true;
+        CHECK(!supports_range_view(blocked));
+        CHECK(default_range_state(blocked).kind == RangeViewKind::None);
+        const auto empty = make_dataset_info(make_float_type(8), make_simple_space({0, 3}));
+        CHECK(default_range_state(empty).kind == RangeViewKind::None);
+    }
+
+    // 1D paging plans and boundaries.
+    {
+        const auto info = make_dataset_info(make_int_type(4, true), make_simple_space({2501}));
+        RangeViewState state = default_range_state(info);
+        ContentPlan plan = plan_dataset_range(info, state);
+        CHECK(plan.pre_state == ReadState::Success);
+        CHECK(plan.presentation == ContentPresentation::NumericTable);
+        CHECK(plan.range_kind == RangeViewKind::Page1D);
+        CHECK(plan.selection.count.size() == 1 && plan.selection.count[0] == 1000);
+        CHECK_U64(plan.selection.start[0], 0);
+        CHECK_U64(plan.window.row_start, 0);
+        CHECK_U64(plan.window.row_count, 1000);
+        CHECK_U64(plan.window.total_rows, 2501);
+        CHECK(plan.expected_elements == 1000);
+        CHECK(plan.selection_is_partial);
+        CHECK(plan.read_allowed);
+
+        state.start = 2000;
+        plan = plan_dataset_range(info, state);
+        CHECK(plan.pre_state == ReadState::Success);
+        CHECK(plan.selection.count.size() == 1 && plan.selection.count[0] == 501);
+        CHECK_U64(plan.window.row_start, 2000);
+        CHECK_U64(plan.window.row_count, 501);
+        CHECK(plan.selection_is_partial);
+
+        state.start = 2500;
+        plan = plan_dataset_range(info, state);
+        CHECK(plan.pre_state == ReadState::Success);
+        CHECK(plan.selection.count[0] == 1);
+        CHECK(plan.selection_is_partial);
+
+        state.start = 2501;
+        plan = plan_dataset_range(info, state);
+        CHECK(plan.pre_state == ReadState::InvalidRange);
+        CHECK(!plan.read_allowed);
+        CHECK(!plan.note.empty());
+
+        state.start = UINT64_MAX - 1;
+        plan = plan_dataset_range(info, state);
+        CHECK(plan.pre_state == ReadState::InvalidRange);
+
+        state.start = 0;
+        state.page_size = 0;
+        plan = plan_dataset_range(info, state);
+        CHECK(plan.pre_state == ReadState::InvalidRange);
+
+        state.page_size = 1;
+        state.start = 2500;
+        plan = plan_dataset_range(info, state);
+        CHECK(plan.pre_state == ReadState::Success);
+        CHECK(plan.selection.count[0] == 1);
+
+        const auto big_info =
+            make_dataset_info(make_int_type(4, true), make_simple_space({100000}));
+        RangeViewState big_state = default_range_state(big_info);
+        big_state.page_size = 100000; // > range_max_elements
+        big_state.start = 0;
+        plan = plan_dataset_range(big_info, big_state);
+        CHECK(plan.pre_state == ReadState::OverBudget);
+        CHECK(!plan.read_allowed);
+        CHECK(plan.note.find("预算") != std::string::npos ||
+              plan.note.find("上限") != std::string::npos);
+    }
+
+    // 1D paged navigation helpers.
+    {
+        const auto space = make_simple_space({2501});
+        RangeViewState state;
+        state.kind = RangeViewKind::Page1D;
+        state.page_size = 1000;
+        state.start = 0;
+        Paged1DNav nav = paged_1d_nav(space, state);
+        CHECK_U64(nav.total, 2501);
+        CHECK_U64(nav.count, 1000);
+        CHECK_U64(nav.page_count, 3);
+        CHECK_U64(nav.page_index, 0);
+        CHECK(!nav.can_prev);
+        CHECK(nav.can_next);
+        CHECK_U64(paged_next_start(nav), 1000);
+        CHECK_U64(paged_prev_start(nav), 0);
+        CHECK_U64(paged_last_start(nav), 2000);
+
+        state.start = 1000;
+        nav = paged_1d_nav(space, state);
+        CHECK_U64(nav.count, 1000);
+        CHECK_U64(nav.page_index, 1);
+        CHECK(nav.can_prev && nav.can_next);
+        CHECK_U64(paged_prev_start(nav), 0);
+        CHECK_U64(paged_next_start(nav), 2000);
+
+        state.start = 2000;
+        nav = paged_1d_nav(space, state);
+        CHECK_U64(nav.count, 501);
+        CHECK_U64(nav.page_index, 2);
+        CHECK(nav.can_prev && !nav.can_next);
+        CHECK_U64(paged_prev_start(nav), 1000);
+        CHECK_U64(paged_next_start(nav), 2000);
+        CHECK_U64(paged_last_start(nav), 2000);
+
+        state.start = 2500;
+        nav = paged_1d_nav(space, state);
+        CHECK_U64(nav.count, 1);
+        CHECK(nav.can_prev && !nav.can_next);
+
+        state.start = 2501; // invalid start is clamped to zero elements in nav
+        nav = paged_1d_nav(space, state);
+        CHECK_U64(nav.count, 0);
+        CHECK(!nav.can_next);
+
+        const auto empty_space = make_simple_space({0});
+        state.start = 0;
+        nav = paged_1d_nav(empty_space, state);
+        CHECK_U64(nav.page_count, 0);
+        CHECK_U64(nav.count, 0);
+        CHECK(!nav.can_prev && !nav.can_next);
+
+        const auto exact_space = make_simple_space({512});
+        state.page_size = 512;
+        state.start = 0;
+        nav = paged_1d_nav(exact_space, state);
+        CHECK_U64(nav.count, 512);
+        CHECK_U64(nav.page_count, 1);
+        CHECK(!nav.can_next);
+        CHECK_U64(paged_last_start(nav), 0);
+
+        const auto huge_space = make_simple_space({UINT64_MAX});
+        state.page_size = 1000;
+        state.start = UINT64_MAX - 5;
+        nav = paged_1d_nav(huge_space, state);
+        CHECK_U64(nav.count, 5);
+        CHECK(!nav.can_next);
+        CHECK(nav.can_prev);
+        CHECK_U64(paged_prev_start(nav), (UINT64_MAX - 5) - 1000);
+        CHECK_U64(paged_last_start(nav), ((UINT64_MAX - 1) / 1000) * 1000);
+    }
+
+    // 2D matrix windows and boundaries.
+    {
+        const auto info = make_dataset_info(make_int_type(4, true), make_simple_space({300, 200}));
+        const RangeViewState def = default_range_state(info);
+        ContentPlan plan = plan_dataset_range(info, def);
+        CHECK(plan.pre_state == ReadState::Success);
+        CHECK(plan.range_kind == RangeViewKind::Matrix2D);
+        CHECK(plan.selection.start.size() == 2);
+        CHECK_U64(plan.selection.start[0], 0);
+        CHECK_U64(plan.selection.start[1], 0);
+        CHECK_U64(plan.selection.count[0], 100);
+        CHECK_U64(plan.selection.count[1], 50);
+        CHECK_U64(plan.window.total_rows, 300);
+        CHECK_U64(plan.window.total_cols, 200);
+        CHECK_U64(plan.window.x_axis, 1);
+        CHECK_U64(plan.window.y_axis, 0);
+        CHECK(plan.expected_elements == 5000);
+        CHECK(plan.selection_is_partial);
+
+        // Edge window clamping.
+        RangeViewState state = def;
+        state.row_start = 250;
+        state.col_start = 180;
+        state.row_count = 100;
+        state.col_count = 50;
+        plan = plan_dataset_range(info, state);
+        CHECK(plan.pre_state == ReadState::Success);
+        CHECK_U64(plan.selection.count[0], 50);
+        CHECK_U64(plan.selection.count[1], 20);
+        CHECK_U64(plan.window.row_count, 50);
+        CHECK_U64(plan.window.col_count, 20);
+        CHECK(plan.expected_elements == 1000);
+        CHECK(plan.selection_is_partial);
+
+        // Display index mapping.
+        CHECK_U64(range_display_index(plan, 0, 0), 0);
+        CHECK_U64(range_display_index(plan, 0, 19), 19);
+        CHECK_U64(range_display_index(plan, 49, 0), 49 * 20);
+        CHECK_U64(range_display_index(plan, 49, 19), 50 * 20 - 1);
+
+        // Invalid requests.
+        RangeViewState bad = def;
+        bad.row_start = 300;
+        CHECK(plan_dataset_range(info, bad).pre_state == ReadState::InvalidRange);
+        bad = def;
+        bad.col_start = 200;
+        CHECK(plan_dataset_range(info, bad).pre_state == ReadState::InvalidRange);
+        bad = def;
+        bad.row_count = 0;
+        CHECK(plan_dataset_range(info, bad).pre_state == ReadState::InvalidRange);
+        bad = def;
+        bad.col_count = 0;
+        CHECK(plan_dataset_range(info, bad).pre_state == ReadState::InvalidRange);
+
+        // Budget limits (element cap and column cap).
+        const auto wide = make_dataset_info(make_float_type(8), make_simple_space({300, 500}));
+        bad = default_range_state(wide);
+        bad.row_count = 100;
+        bad.col_count = 100; // 10000 > 8192
+        plan = plan_dataset_range(wide, bad);
+        CHECK(plan.pre_state == ReadState::OverBudget);
+        CHECK(!plan.read_allowed);
+        bad.row_count = 1;
+        bad.col_count = 257; // > 256 columns
+        plan = plan_dataset_range(wide, bad);
+        CHECK(plan.pre_state == ReadState::OverBudget);
+
+        const auto small = make_dataset_info(make_float_type(8), make_simple_space({70, 40}));
+        const auto small_state = default_range_state(small);
+        CHECK_U64(small_state.row_count, 70);
+        CHECK_U64(small_state.col_count, 40);
+        const auto small_plan = plan_dataset_range(small, small_state);
+        CHECK(small_plan.pre_state == ReadState::Success);
+        CHECK(!small_plan.selection_is_partial);
+        CHECK(small_plan.expected_elements == 2800);
+    }
+
+    // Axis-window navigation helper.
+    {
+        AxisWindowNav nav = axis_window_nav(250, 0, 100);
+        CHECK(!nav.can_prev);
+        CHECK(nav.can_next);
+        CHECK_U64(nav.prev_start, 0);
+        CHECK_U64(nav.next_start, 100);
+        nav = axis_window_nav(250, 100, 100);
+        CHECK(nav.can_prev && nav.can_next);
+        CHECK_U64(nav.prev_start, 0);
+        CHECK_U64(nav.next_start, 200);
+        nav = axis_window_nav(250, 200, 100);
+        CHECK(nav.can_prev && !nav.can_next);
+        CHECK_U64(nav.prev_start, 100);
+        CHECK_U64(nav.next_start, 200);
+        nav = axis_window_nav(250, 0, 250);
+        CHECK(!nav.can_prev && !nav.can_next);
+        nav = axis_window_nav(0, 0, 100);
+        CHECK(!nav.can_prev && !nav.can_next);
+        nav = axis_window_nav(250, 100, 0);
+        CHECK(!nav.can_next);
+        nav = axis_window_nav(UINT64_MAX, UINT64_MAX - 50, 100);
+        CHECK(nav.can_prev);
+        CHECK(!nav.can_next);
+        CHECK_U64(nav.prev_start, (UINT64_MAX - 50) - 100);
+    }
+
+    // 3+ dimensional slice planning and dimension mapping.
+    {
+        const auto info4 =
+            make_dataset_info(make_float_type(4), make_simple_space({3, 4, 5, 6}));
+        RangeViewState state = default_range_state(info4);
+        ContentPlan plan = plan_dataset_range(info4, state);
+        CHECK(plan.pre_state == ReadState::Success);
+        CHECK(plan.range_kind == RangeViewKind::SliceND);
+        CHECK(plan.window.is_slice);
+        CHECK(plan.window.x_axis == 3);
+        CHECK(plan.window.y_axis == 2);
+        CHECK_U64(plan.window.total_rows, 5);
+        CHECK_U64(plan.window.total_cols, 6);
+        CHECK_U64(plan.window.row_count, 5);
+        CHECK_U64(plan.window.col_count, 6);
+        CHECK(plan.selection.start.size() == 4);
+        CHECK(plan.selection.count.size() == 4);
+        CHECK_U64(plan.selection.count[0], 1);
+        CHECK_U64(plan.selection.count[1], 1);
+        CHECK_U64(plan.selection.count[2], 5);
+        CHECK_U64(plan.selection.count[3], 6);
+        CHECK(plan.expected_elements == 30);
+        CHECK(plan.selection_is_partial);
+        CHECK_U64(range_display_index(plan, 0, 0), 0);
+        CHECK_U64(range_display_index(plan, 1, 0), 6);
+        CHECK_U64(range_display_index(plan, 1, 4), 10);
+        CHECK_U64(range_display_index(plan, 4, 5), 29);
+
+        // Fixed indices and a sub-window.
+        state.fixed[0] = 2;
+        state.fixed[1] = 3;
+        state.row_start = 1;
+        state.row_count = 3;
+        state.col_start = 2;
+        state.col_count = 4;
+        plan = plan_dataset_range(info4, state);
+        CHECK(plan.pre_state == ReadState::Success);
+        CHECK_U64(plan.selection.start[0], 2);
+        CHECK_U64(plan.selection.start[1], 3);
+        CHECK_U64(plan.selection.start[2], 1);
+        CHECK_U64(plan.selection.start[3], 2);
+        CHECK_U64(plan.selection.count[0], 1);
+        CHECK_U64(plan.selection.count[1], 1);
+        CHECK_U64(plan.selection.count[2], 3);
+        CHECK_U64(plan.selection.count[3], 4);
+        CHECK(plan.expected_elements == 12);
+        CHECK_U64(range_display_index(plan, 0, 0), 0);
+        CHECK_U64(range_display_index(plan, 2, 3), 11);
+
+        // Fixed index out of range / rank-shape mismatch / axis collision.
+        RangeViewState bad = state;
+        bad.fixed[0] = 3; // dim0 size is 3 -> invalid
+        CHECK(plan_dataset_range(info4, bad).pre_state == ReadState::InvalidRange);
+        bad = state;
+        bad.shape[1] = 99;
+        CHECK(plan_dataset_range(info4, bad).pre_state == ReadState::InvalidRange);
+        bad = state;
+        bad.rank = 3;
+        CHECK(plan_dataset_range(info4, bad).pre_state == ReadState::InvalidRange);
+        bad = state;
+        bad.x_axis = 2;
+        bad.y_axis = 2;
+        CHECK(plan_dataset_range(info4, bad).pre_state == ReadState::InvalidRange);
+        bad = state;
+        bad.x_axis = 4;
+        CHECK(plan_dataset_range(info4, bad).pre_state == ReadState::InvalidRange);
+        bad = state;
+        bad.col_start = 6;
+        CHECK(plan_dataset_range(info4, bad).pre_state == ReadState::InvalidRange);
+        bad = state;
+        bad.row_start = 5;
+        CHECK(plan_dataset_range(info4, bad).pre_state == ReadState::InvalidRange);
+        bad = state;
+        bad.row_count = 0;
+        CHECK(plan_dataset_range(info4, bad).pre_state == ReadState::InvalidRange);
+
+        // Axis changes preserve valid old fixed indices, reset new fixed dims
+        // to 0, preserve unchanged-axis ranges and reset changed-axis ranges.
+        const auto space4 = make_simple_space({3, 4, 5, 6});
+        RangeViewState axis_state = default_range_state(info4);
+        axis_state.fixed[0] = 2;
+        axis_state.fixed[1] = 3;
+        axis_state.row_start = 1;
+        axis_state.row_count = 4;
+        axis_state.col_start = 2;
+        axis_state.col_count = 3;
+        std::string error;
+        CHECK(update_slice_axes(axis_state, space4, 1, 2, error));
+        CHECK(error.empty());
+        CHECK(axis_state.x_axis == 1);
+        CHECK(axis_state.y_axis == 2);
+        CHECK(axis_state.fixed.size() == 4);
+        CHECK_U64(axis_state.fixed[0], 2); // old fixed dim0 stays valid and is preserved
+        CHECK_U64(axis_state.fixed[3], 0); // old x axis becomes fixed -> 0
+        CHECK_U64(axis_state.col_start, 0);    // changed axis -> reset
+        CHECK_U64(axis_state.col_count, 4);    // min(default 50, new x dim 4)
+        CHECK_U64(axis_state.row_start, 1);    // y axis unchanged -> preserved
+        CHECK_U64(axis_state.row_count, 4);    // preserved within dim 5
+
+        // Invalid fixed index on an old fixed dimension falls back to 0 when
+        // that dimension remains fixed.
+        RangeViewState carry = default_range_state(info4);
+        carry.kind = RangeViewKind::SliceND;
+        carry.x_axis = 2;
+        carry.y_axis = 3;
+        carry.fixed.assign(4, 0);
+        carry.fixed[0] = 9; // invalid for dim0 size 3
+        carry.col_start = 1;
+        carry.col_count = 2;
+        carry.row_start = 4;
+        carry.row_count = 3;
+        CHECK(update_slice_axes(carry, space4, 1, 3, error));
+        CHECK_U64(carry.fixed[0], 0); // invalid fixed reset
+        CHECK_U64(carry.fixed[2], 0); // old y? old x=2 -> new fixed -> 0
+        CHECK_U64(carry.col_count, 4); // x changed
+        CHECK_U64(carry.row_count, 2); // y unchanged: min(old 3, dims[3]=6 - start4 = 2)
+
+        // Same axis / out-of-range / zero-length dimension rejected without mutation.
+        RangeViewState unchanged = carry;
+        CHECK(!update_slice_axes(carry, space4, 2, 2, error));
+        CHECK(!error.empty());
+        CHECK(carry.x_axis == unchanged.x_axis && carry.y_axis == unchanged.y_axis);
+        CHECK(!update_slice_axes(carry, space4, 0, 4, error));
+        CHECK(carry.x_axis == unchanged.x_axis && carry.y_axis == unchanged.y_axis);
+        const auto zero_space = make_simple_space({2, 0, 3});
+        RangeViewState zero_state;
+        zero_state.kind = RangeViewKind::SliceND;
+        zero_state.rank = 3;
+        zero_state.shape = {2, 0, 3};
+        zero_state.x_axis = 2;
+        zero_state.y_axis = 0;
+        zero_state.fixed = {0, 0, 0};
+        CHECK(!update_slice_axes(zero_state, zero_space, 2, 0, error));
+        CHECK(!error.empty());
+    }
+}
+
+void test_ranges_file_paging() {
+    using namespace h5b::core;
+    using namespace h5b::doc;
+    using namespace h5b::viewer;
+    auto session = open_session_sample("ranges.h5");
+    std::string error;
+
+    CHECK(session->navigate_to_path("/paged_int32", error));
+    {
+        const auto &view_ptr = session->dataset_view();
+        CHECK(view_ptr != nullptr);
+        if (!view_ptr) return;
+        DatasetViewState &view = *view_ptr;
+        CHECK(view.range.kind == RangeViewKind::Page1D);
+        CHECK_U64(view.range.page_size, 1000);
+        CHECK_U64(view.range.start, 0);
+        CHECK(view.plan.pre_state == ReadState::Success);
+        CHECK(view.read.state == ReadState::Success);
+        CHECK_U64(view.read.data.i64.size(), 1000);
+        CHECK_I64(view.read.data.i64[0], -1000);
+        CHECK_I64(view.read.data.i64[999], -1);
+        CHECK_U64(view.plan.window.total_rows, 2501);
+
+        // Next page: [1000, 2000)
+        RangeViewState requested = view.range;
+        requested.start = 1000;
+        CHECK(session->set_dataset_range(requested, error));
+        CHECK_U64(view.read.data.i64.size(), 1000);
+        CHECK_I64(view.read.data.i64[0], 0);
+        CHECK_I64(view.read.data.i64[999], 999);
+
+        // Revisiting page 1 hits the cache instead of re-reading.
+        auto stats_before = session->stats();
+        requested.start = 0;
+        CHECK(session->set_dataset_range(requested, error));
+        auto stats_after = session->stats();
+        CHECK(stats_after.dataset_read_executions == stats_before.dataset_read_executions);
+        CHECK(stats_after.dataset_cache_hits == stats_before.dataset_cache_hits + 1);
+        CHECK_I64(view.read.data.i64[0], -1000);
+
+        // Last page: 501 elements.
+        requested.start = 2000;
+        CHECK(session->set_dataset_range(requested, error));
+        CHECK(view.plan.pre_state == ReadState::Success);
+        CHECK_U64(view.plan.selection.count[0], 501);
+        CHECK_U64(view.plan.window.row_count, 501);
+        CHECK_U64(view.read.data.i64.size(), 501);
+        CHECK_I64(view.read.data.i64[0], 1000);
+        CHECK_I64(view.read.data.i64[500], 1500);
+
+        // Invalid start: no read is executed, state is InvalidRange.
+        stats_before = session->stats();
+        requested.start = 2501;
+        CHECK(!session->set_dataset_range(requested, error));
+        CHECK(!error.empty());
+        CHECK(view.plan.pre_state == ReadState::InvalidRange);
+        CHECK(!view.read_attempted);
+        CHECK(session->stats().dataset_read_executions ==
+              stats_before.dataset_read_executions);
+
+        // Page size change recalculates range.
+        requested = view.range;
+        requested.page_size = 512;
+        requested.start = 0;
+        CHECK(session->set_dataset_range(requested, error));
+        CHECK(view.plan.pre_state == ReadState::Success);
+        CHECK_U64(view.plan.selection.count[0], 512);
+        CHECK_I64(view.read.data.i64[511], -489);
+
+        // Page size larger than the remaining elements reads the rest in one
+        // page (actual count stays within the element budget).
+        requested.page_size = 4096;
+        requested.start = 0;
+        CHECK(session->set_dataset_range(requested, error));
+        CHECK(view.plan.pre_state == ReadState::Success);
+        CHECK_U64(view.plan.selection.count[0], 2501);
+        CHECK(!view.plan.selection_is_partial);
+        CHECK_U64(view.read.data.i64.size(), 2501);
+        CHECK_I64(view.read.data.i64[2500], 1500);
+    }
+
+    // 64-bit unsigned precision across pages.
+    CHECK(session->navigate_to_path("/paged_uint64", error));
+    {
+        DatasetViewState &view = *session->dataset_view();
+        CHECK_U64(view.read.data.u64.size(), 1000);
+        const uint64_t expected0 = (uint64_t{1} << 63) + 3;
+        CHECK_U64(view.read.data.u64[0], expected0);
+        CHECK_U64(view.read.data.u64[999], expected0 + 999 * 7);
+        RangeViewState requested = view.range;
+        requested.start = 2000;
+        CHECK(session->set_dataset_range(requested, error));
+        CHECK_U64(view.read.data.u64.size(), 500);
+        CHECK_U64(view.read.data.u64[0], expected0 + 2000 * 7);
+        CHECK_U64(view.read.data.u64[499], expected0 + 2499 * 7);
+        CHECK(view.read.data.u64[499] > (uint64_t{1} << 53));
+    }
+
+    // Float64 special values and last partial page.
+    CHECK(session->navigate_to_path("/paged_float64", error));
+    {
+        DatasetViewState &view = *session->dataset_view();
+        CHECK_U64(view.read.data.f64.size(), 1000);
+        CHECK(std::isnan(view.read.data.f64[0]));
+        CHECK(std::isinf(view.read.data.f64[1]) && view.read.data.f64[1] > 0);
+        CHECK(std::isinf(view.read.data.f64[2]) && view.read.data.f64[2] < 0);
+        CHECK(view.read.data.f64[3] == 0.0 && std::signbit(view.read.data.f64[3]));
+        CHECK_DOUBLE(view.read.data.f64[4], 1.0);
+        CHECK_DOUBLE(view.read.data.f64[999], 999 * 0.25);
+        RangeViewState requested = view.range;
+        requested.start = 1000;
+        CHECK(session->set_dataset_range(requested, error));
+        CHECK_U64(view.read.data.f64.size(), 200);
+        CHECK_DOUBLE(view.read.data.f64[0], 250.0);
+        CHECK_DOUBLE(view.read.data.f64[199], 1199 * 0.25);
+    }
+
+    // Single element and exactly-one-page datasets.
+    CHECK(session->navigate_to_path("/paged_single", error));
+    {
+        DatasetViewState &view = *session->dataset_view();
+        CHECK(view.plan.pre_state == ReadState::Success);
+        CHECK_U64(view.plan.selection.count[0], 1);
+        CHECK(!view.plan.selection_is_partial);
+        CHECK_U64(view.read.data.i64.size(), 1);
+        CHECK_I64(view.read.data.i64[0], -9007199254740993LL);
+    }
+    CHECK(session->navigate_to_path("/paged_exact_512", error));
+    {
+        DatasetViewState &view = *session->dataset_view();
+        RangeViewState requested = view.range;
+        requested.page_size = 512;
+        requested.start = 0;
+        CHECK(session->set_dataset_range(requested, error));
+        CHECK(view.plan.pre_state == ReadState::Success);
+        CHECK_U64(view.plan.selection.count[0], 512);
+        CHECK(!view.plan.selection_is_partial);
+        CHECK_U64(view.read.data.u64.size(), 512);
+        CHECK_U64(view.read.data.u64[511], 511);
+    }
+
+    // Cache eviction is bounded (128 entries) and revisits miss after eviction.
+    CHECK(session->navigate_to_path("/paged_float64", error));
+    {
+        DatasetViewState &view = *session->dataset_view();
+        session->reset_stats();
+        RangeViewState requested = view.range;
+        requested.page_size = 1;
+        for (uint64_t i = 0; i < 140; ++i) {
+            requested.start = i;
+            CHECK(session->set_dataset_range(requested, error));
+            CHECK_U64(view.read.data.f64.size(), 1);
+            if (i == 0) {
+                CHECK(std::isnan(view.read.data.f64[0]));
+            } else if (i == 1) {
+                CHECK(std::isinf(view.read.data.f64[0]) && view.read.data.f64[0] > 0);
+            } else if (i == 2) {
+                CHECK(std::isinf(view.read.data.f64[0]) && view.read.data.f64[0] < 0);
+            } else if (i == 3) {
+                CHECK(view.read.data.f64[0] == 0.0 && std::signbit(view.read.data.f64[0]));
+            } else {
+                CHECK_DOUBLE(view.read.data.f64[0], static_cast<double>(i) * 0.25);
+            }
+        }
+        auto stats = session->stats();
+        CHECK_U64(stats.dataset_read_executions, 140);
+        CHECK(stats.cache_evictions > 0);
+
+        auto before = session->stats();
+        requested.start = 139;
+        CHECK(session->set_dataset_range(requested, error));
+        auto after_hit = session->stats();
+        CHECK(after_hit.dataset_read_executions == before.dataset_read_executions);
+        CHECK(after_hit.dataset_cache_hits == before.dataset_cache_hits + 1);
+        CHECK_DOUBLE(view.read.data.f64[0], 139.0 * 0.25);
+
+        before = session->stats();
+        requested.start = 0; // evicted earlier
+        CHECK(session->set_dataset_range(requested, error));
+        auto after_miss = session->stats();
+        CHECK(after_miss.dataset_read_executions == before.dataset_read_executions + 1);
+        CHECK(std::isnan(view.read.data.f64[0]));
+    }
+}
+
+void test_ranges_file_matrix_and_slices() {
+    using namespace h5b::core;
+    using namespace h5b::doc;
+    using namespace h5b::viewer;
+    auto session = open_session_sample("ranges.h5");
+    std::string error;
+
+    // Chunked + compressed 300x200 Float32 matrix.
+    CHECK(session->navigate_to_path("/matrix_300x200", error));
+    {
+        DatasetViewState &view = *session->dataset_view();
+        CHECK(view.range.kind == RangeViewKind::Matrix2D);
+        CHECK(view.plan.pre_state == ReadState::Success);
+        const auto &plan = view.plan;
+        CHECK_U64(plan.window.row_count, 100);
+        CHECK_U64(plan.window.col_count, 50);
+        CHECK_U64(view.read.data.f32.size(), 5000);
+        CHECK_DOUBLE(view.read.data.f32[range_display_index(plan, 0, 0)], 0.0);
+        CHECK_DOUBLE(view.read.data.f32[range_display_index(plan, 0, 49)], 49.0);
+        CHECK_DOUBLE(view.read.data.f32[range_display_index(plan, 99, 0)], 99.0 * 200.0);
+        CHECK_DOUBLE(view.read.data.f32[range_display_index(plan, 99, 49)], 99.0 * 200.0 + 49.0);
+
+        // Interior sub-window.
+        RangeViewState requested = view.range;
+        requested.row_start = 100;
+        requested.col_start = 50;
+        requested.row_count = 50;
+        requested.col_count = 25;
+        CHECK(session->set_dataset_range(requested, error));
+        CHECK(view.plan.pre_state == ReadState::Success);
+        CHECK_U64(view.plan.selection.count[0], 50);
+        CHECK_U64(view.plan.selection.count[1], 25);
+        CHECK_U64(view.read.data.f32.size(), 1250);
+        const auto &p2 = view.plan;
+        CHECK_DOUBLE(view.read.data.f32[range_display_index(p2, 0, 0)],
+                     100.0 * 200.0 + 50.0);
+        CHECK_DOUBLE(view.read.data.f32[range_display_index(p2, 49, 24)],
+                     149.0 * 200.0 + 74.0);
+
+        // Edge window clipped at the bottom/right.
+        requested = view.range;
+        requested.row_start = 280;
+        requested.col_start = 190;
+        requested.row_count = 100;
+        requested.col_count = 50;
+        CHECK(session->set_dataset_range(requested, error));
+        CHECK(view.plan.pre_state == ReadState::Success);
+        CHECK_U64(view.plan.window.row_count, 20);
+        CHECK_U64(view.plan.window.col_count, 10);
+        CHECK_U64(view.plan.selection.count[0], 20);
+        CHECK_U64(view.plan.selection.count[1], 10);
+        CHECK_U64(view.read.data.f32.size(), 200);
+        CHECK_DOUBLE(view.read.data.f32[range_display_index(view.plan, 0, 0)],
+                     280.0 * 200.0 + 190.0);
+        CHECK_DOUBLE(view.read.data.f32[range_display_index(view.plan, 19, 9)],
+                     299.0 * 200.0 + 199.0);
+
+        // Invalid and over-budget requests perform no HDF5 read.
+        auto before = session->stats();
+        requested = view.range;
+        requested.row_start = 300;
+        CHECK(!session->set_dataset_range(requested, error));
+        CHECK(view.plan.pre_state == ReadState::InvalidRange);
+        CHECK(!view.read_attempted);
+        CHECK(session->stats().dataset_read_executions ==
+              before.dataset_read_executions);
+
+        requested = view.range;
+        requested.row_start = 0;
+        requested.col_start = 0;
+        requested.row_count = 100;
+        requested.col_count = 100; // 10000 > 8192 elements
+        CHECK(!session->set_dataset_range(requested, error));
+        CHECK(view.plan.pre_state == ReadState::OverBudget);
+        CHECK(session->stats().dataset_read_executions ==
+              before.dataset_read_executions);
+
+        requested = view.range;
+        requested.row_count = 100;
+        requested.col_count = 257; // clamped to 200 cols, still 20000 elements
+        CHECK(!session->set_dataset_range(requested, error));
+        CHECK(view.plan.pre_state == ReadState::OverBudget);
+
+        requested = view.range;
+        requested.row_count = 1;
+        requested.col_count = 0;
+        CHECK(!session->set_dataset_range(requested, error));
+        CHECK(view.plan.pre_state == ReadState::InvalidRange);
+
+        // Returning to the initial default window can reuse the read cache.
+        requested = viewer::RangeViewState{};
+        const auto &info = *view.info;
+        requested = viewer::default_range_state(info);
+        auto before_back = session->stats();
+        CHECK(session->set_dataset_range(requested, error));
+        auto after_back = session->stats();
+        CHECK(view.plan.pre_state == ReadState::Success);
+        CHECK(after_back.dataset_read_executions == before_back.dataset_read_executions);
+        CHECK(after_back.dataset_cache_hits == before_back.dataset_cache_hits + 1);
+    }
+
+    // Chunked Float64 matrix interior/edge precision.
+    CHECK(session->navigate_to_path("/matrix_150x120_f64", error));
+    {
+        DatasetViewState &view = *session->dataset_view();
+        RangeViewState requested = view.range;
+        requested.row_start = 31;
+        requested.col_start = 17;
+        requested.row_count = 10;
+        requested.col_count = 12;
+        CHECK(session->set_dataset_range(requested, error));
+        CHECK(view.plan.pre_state == ReadState::Success);
+        CHECK_U64(view.read.data.f64.size(), 120);
+        const auto &plan = view.plan;
+        for (uint64_t r = 0; r < 10; ++r) {
+            for (uint64_t c = 0; c < 12; ++c) {
+                const uint64_t idx = range_display_index(plan, r, c);
+                const double expected = static_cast<double>(31 + r) * 1000.0 +
+                                        static_cast<double>(17 + c) + 0.5;
+                CHECK_DOUBLE(view.read.data.f64[idx], expected);
+            }
+        }
+        // Right/bottom edge.
+        requested = view.range;
+        requested.row_start = 145;
+        requested.col_start = 115;
+        requested.row_count = 10;
+        requested.col_count = 10;
+        CHECK(session->set_dataset_range(requested, error));
+        CHECK_U64(view.plan.window.row_count, 5);
+        CHECK_U64(view.plan.window.col_count, 5);
+        CHECK_U64(view.read.data.f64.size(), 25);
+        CHECK_DOUBLE(view.read.data.f64[range_display_index(view.plan, 4, 4)],
+                     149.0 * 1000.0 + 119.0 + 0.5);
+    }
+
+    // 3D slice: default, fixed index, axis swap/transposition and invalid fixed.
+    CHECK(session->navigate_to_path("/slice_3d_int32", error));
+    {
+        DatasetViewState &view = *session->dataset_view();
+        const auto &space = view.info->space;
+        CHECK(view.range.kind == RangeViewKind::SliceND);
+        CHECK(view.plan.pre_state == ReadState::Success);
+        CHECK(view.range.x_axis == 2);
+        CHECK(view.range.y_axis == 1);
+        CHECK_U64(view.read.data.i64.size(), 30);
+        for (uint64_t r = 0; r < 5; ++r) {
+            for (uint64_t c = 0; c < 6; ++c) {
+                const int64_t expected = static_cast<int64_t>(r * 10 + c);
+                CHECK_I64(view.read.data.i64[range_display_index(view.plan, r, c)], expected);
+            }
+        }
+        RangeViewState requested = view.range;
+        requested.fixed[0] = 2;
+        requested.row_start = 1;
+        requested.row_count = 3;
+        requested.col_start = 2;
+        requested.col_count = 4;
+        CHECK(session->set_dataset_range(requested, error));
+        CHECK(view.plan.pre_state == ReadState::Success);
+        CHECK_U64(view.plan.selection.start[0], 2);
+        CHECK_U64(view.plan.selection.start[1], 1);
+        CHECK_U64(view.plan.selection.start[2], 2);
+        CHECK_U64(view.read.data.i64.size(), 12);
+        for (uint64_t r = 0; r < 3; ++r) {
+            for (uint64_t c = 0; c < 4; ++c) {
+                const int64_t expected =
+                    static_cast<int64_t>(2 * 100 + (1 + r) * 10 + (2 + c));
+                CHECK_I64(view.read.data.i64[range_display_index(view.plan, r, c)], expected);
+            }
+        }
+        // Invalid fixed index is rejected without reading.
+        auto before = session->stats();
+        requested = view.range;
+        requested.fixed[0] = 4;
+        CHECK(!session->set_dataset_range(requested, error));
+        CHECK(view.plan.pre_state == ReadState::InvalidRange);
+        CHECK(session->stats().dataset_read_executions ==
+              before.dataset_read_executions);
+
+        // Axis change x=1,y=0 via helper on applied state (fixed dim2 -> 0).
+        RangeViewState next = view.range;
+        next.fixed[0] = 0;
+        next.row_start = 0;
+        next.row_count = 4;
+        next.col_start = 0;
+        next.col_count = 5;
+        CHECK(update_slice_axes(next, space, 1, 2, error));
+        // x=1, y=2 (shape [4,5,6]) -> fixed dim0 preserved (0); ranges reset for
+        // both axes because both changed from x=2,y=1.
+        CHECK(next.x_axis == 1);
+        CHECK(next.y_axis == 2);
+        CHECK_U64(next.col_count, 5); // dim1 size 5
+        CHECK_U64(next.row_count, 6); // dim2 size 6
+        CHECK(session->set_dataset_range(next, error));
+        CHECK(view.plan.pre_state == ReadState::Success);
+        // Selection order is original [dim0, dim1, dim2] = [1, 5, 6].
+        CHECK_U64(view.plan.selection.start[0], 0);
+        CHECK_U64(view.plan.selection.start[1], 0);
+        CHECK_U64(view.plan.selection.start[2], 0);
+        CHECK_U64(view.plan.selection.count[0], 1);
+        CHECK_U64(view.plan.selection.count[1], 5);
+        CHECK_U64(view.plan.selection.count[2], 6);
+        CHECK_U64(view.read.data.i64.size(), 30);
+        for (uint64_t r = 0; r < 6; ++r) { // y = axis 2
+            for (uint64_t c = 0; c < 5; ++c) { // x = axis 1
+                const int64_t expected = static_cast<int64_t>(c * 10 + r);
+                CHECK_I64(view.read.data.i64[range_display_index(view.plan, r, c)], expected);
+            }
+        }
+
+        // x=0 (cols), y=2 (rows): x < y; read buffer is column-major in display terms.
+        RangeViewState transposed = view.range;
+        CHECK(update_slice_axes(transposed, space, 0, 2, error));
+        // fixed dim1 gets 0; ranges reset to dim sizes 4 (x=dim0) and 6 (y=dim2).
+        CHECK_U64(transposed.col_count, 4);
+        CHECK_U64(transposed.row_count, 6);
+        CHECK(session->set_dataset_range(transposed, error));
+        CHECK(view.plan.pre_state == ReadState::Success);
+        CHECK_U64(view.plan.selection.count[0], 4);
+        CHECK_U64(view.plan.selection.count[1], 1);
+        CHECK_U64(view.plan.selection.count[2], 6);
+        CHECK_U64(view.read.data.i64.size(), 24);
+        for (uint64_t r = 0; r < 6; ++r) {
+            for (uint64_t c = 0; c < 4; ++c) {
+                const int64_t expected = static_cast<int64_t>(c * 100 + r);
+                CHECK_I64(view.read.data.i64[range_display_index(view.plan, r, c)], expected);
+            }
+        }
+    }
+
+    // 4D Float32 slice with arbitrary axes and preserved fixed index.
+    CHECK(session->navigate_to_path("/slice_4d_float32", error));
+    {
+        DatasetViewState &view = *session->dataset_view();
+        const auto &space = view.info->space;
+        RangeViewState state = view.range;
+        state.fixed[0] = 2;
+        CHECK(update_slice_axes(state, space, 1, 3, error));
+        CHECK(state.x_axis == 1);
+        CHECK(state.y_axis == 3);
+        CHECK_U64(state.fixed[0], 2);
+        CHECK_U64(state.fixed[2], 0);
+        CHECK(session->set_dataset_range(state, error));
+        CHECK(view.plan.pre_state == ReadState::Success);
+        CHECK_U64(view.plan.selection.count[0], 1);
+        CHECK_U64(view.plan.selection.count[1], 4);
+        CHECK_U64(view.plan.selection.count[2], 1);
+        CHECK_U64(view.plan.selection.count[3], 6);
+        CHECK_U64(view.read.data.f32.size(), 24);
+        for (uint64_t r = 0; r < 6; ++r) {
+            for (uint64_t c = 0; c < 4; ++c) {
+                const uint64_t original = 2 * 1000 + c * 100 + 0 * 10 + r;
+                CHECK_DOUBLE(view.read.data.f32[range_display_index(view.plan, r, c)],
+                             static_cast<double>(original));
+            }
+        }
+    }
+
+    // 5D UInt16 slice with all three remaining dimensions fixed.
+    CHECK(session->navigate_to_path("/slice_5d_uint16", error));
+    {
+        DatasetViewState &view = *session->dataset_view();
+        RangeViewState requested = view.range;
+        requested.fixed[0] = 1;
+        requested.fixed[1] = 2;
+        requested.fixed[2] = 3;
+        requested.row_start = 1; // y = axis 3 (size 5)
+        requested.row_count = 4;
+        requested.col_start = 2; // x = axis 4 (size 6)
+        requested.col_count = 4;
+        CHECK(session->set_dataset_range(requested, error));
+        CHECK(view.plan.pre_state == ReadState::Success);
+        CHECK_U64(view.plan.selection.count[0], 1);
+        CHECK_U64(view.plan.selection.count[1], 1);
+        CHECK_U64(view.plan.selection.count[2], 1);
+        CHECK_U64(view.plan.selection.count[3], 4);
+        CHECK_U64(view.plan.selection.count[4], 4);
+        CHECK_U64(view.read.data.u64.size(), 16);
+        for (uint64_t r = 0; r < 4; ++r) {
+            for (uint64_t c = 0; c < 4; ++c) {
+                const uint64_t expected =
+                    1 * 10000 + 2 * 1000 + 3 * 100 + (1 + r) * 10 + (2 + c);
+                CHECK_U64(view.read.data.u64[range_display_index(view.plan, r, c)], expected);
+            }
+        }
+    }
+
+    // Degenerate 1-length dimensions.
+    CHECK(session->navigate_to_path("/slice_degenerate", error));
+    {
+        DatasetViewState &view = *session->dataset_view();
+        const auto &space = view.info->space;
+        // Shape [1,5,1,6]: default x=3(6), y=2(1).
+        CHECK(view.range.x_axis == 3);
+        CHECK(view.range.y_axis == 2);
+        CHECK_U64(view.plan.window.row_count, 1);
+        CHECK_U64(view.plan.window.col_count, 6);
+        CHECK_U64(view.read.data.i64.size(), 6);
+        for (uint64_t c = 0; c < 6; ++c) {
+            CHECK_I64(view.read.data.i64[range_display_index(view.plan, 0, c)],
+                      static_cast<int64_t>(c));
+        }
+        RangeViewState state = view.range;
+        CHECK(update_slice_axes(state, space, 1, 3, error));
+        CHECK(session->set_dataset_range(state, error));
+        CHECK(view.plan.pre_state == ReadState::Success);
+        CHECK_U64(view.plan.window.row_count, 6);
+        CHECK_U64(view.plan.window.col_count, 5);
+        CHECK_U64(view.read.data.i64.size(), 30);
+        for (uint64_t r = 0; r < 6; ++r) {
+            for (uint64_t c = 0; c < 5; ++c) {
+                const int64_t expected = static_cast<int64_t>(c * 10 + r);
+                CHECK_I64(view.read.data.i64[range_display_index(view.plan, r, c)], expected);
+            }
+        }
+        // Length-1 fixed dimension only accepts index 0.
+        state = view.range;
+        state.fixed[0] = 1;
+        CHECK(!session->set_dataset_range(state, error));
+        CHECK(view.plan.pre_state == ReadState::InvalidRange);
+    }
+
+    // Zero-length dimension dataset is an empty state (no range request issued).
+    {
+        auto desc = session->file().describe("/slice_zero_dim");
+        CHECK(desc.ok());
+        if (desc.ok()) {
+            const auto plan = plan_dataset_content(*desc.value().dataset);
+            CHECK(plan.pre_state == ReadState::Empty);
+            CHECK(plan.presentation == ContentPresentation::Empty);
+            CHECK(plan.range_kind == RangeViewKind::None);
+            const auto &space = desc.value().dataset->space;
+            auto limits = ReadLimits{};
+            auto read = session->file().read_dataset(
+                "/slice_zero_dim", full_selection(space), limits);
+            CHECK(read.ok());
+            if (read.ok()) CHECK(read.value().state == ReadState::Empty);
+        }
+    }
+}
+
+void test_cache_invalidation_and_stats() {
+    using namespace h5b::core;
+    using namespace h5b::doc;
+    using namespace h5b::viewer;
+    std::string error;
+
+    // Group refresh: subtree caches refreshed, unrelated branches preserved.
+    {
+        auto session = open_session_sample("basic.h5");
+        const ReadLimits default_limits;
+        const auto &rate0 = session->read_dataset_cached("/metadata/rate", {}, default_limits);
+        CHECK(rate0.result_ok && rate0.read.state == ReadState::Success);
+        auto stats_mid = session->stats();
+        const auto &rate1 = session->read_dataset_cached("/metadata/rate", {}, default_limits);
+        auto stats_after = session->stats();
+        CHECK(rate1.result_ok);
+        CHECK(stats_after.dataset_read_executions == stats_mid.dataset_read_executions);
+        CHECK(stats_after.dataset_cache_hits == stats_mid.dataset_cache_hits + 1);
+
+        ReadLimits attr_limits;
+        attr_limits.max_elements = 8;
+        attr_limits.max_bytes = 64 * 1024;
+        const auto &scale0 = session->read_attribute_cached("/", "scale", attr_limits);
+        CHECK(scale0.result_ok && scale0.read.state == ReadState::Success);
+        auto st_attr0 = session->stats();
+        const auto &scale1 = session->read_attribute_cached("/", "scale", attr_limits);
+        auto st_attr1 = session->stats();
+        CHECK(st_attr1.attribute_read_executions == st_attr0.attribute_read_executions);
+        CHECK(st_attr1.attribute_cache_hits == st_attr0.attribute_cache_hits + 1);
+        (void)scale1;
+
+        CHECK(session->navigate_to_path("/data", error));
+        CHECK(session->select_entry("/data/response", error));
+        session->set_filter("resp");
+        const auto *response_entry = find_entry(*session->current_listing(), "response");
+        CHECK(response_entry != nullptr);
+        if (response_entry) {
+            const auto p1 = session->preview_for_entry(*response_entry, true);
+            CHECK(p1.kind != PreviewKind::Pending);
+        }
+        session->toggle_tree_node("/data");
+        auto *tree_data = session->find_tree_node("/data");
+        CHECK(tree_data && tree_data->loaded && tree_data->expanded);
+
+        auto before_refresh = session->stats();
+        CHECK(session->refresh_location(error));
+        CHECK(error.empty());
+        CHECK(session->location().path == "/data");
+        CHECK(session->selection_path() == "/data/response");
+        CHECK(session->filter() == "resp");
+        auto after_refresh = session->stats();
+        CHECK(after_refresh.listing_calls == before_refresh.listing_calls + 1);
+        tree_data = session->find_tree_node("/data");
+        CHECK(tree_data && tree_data->loaded && tree_data->listing && tree_data->expanded);
+
+        // /metadata/rate and root attribute caches are outside the refreshed subtree.
+        auto st_unrelated0 = session->stats();
+        const auto &rate2 = session->read_dataset_cached("/metadata/rate", {}, default_limits);
+        auto st_unrelated1 = session->stats();
+        CHECK(rate2.result_ok);
+        CHECK(st_unrelated1.dataset_read_executions == st_unrelated0.dataset_read_executions);
+        CHECK(st_unrelated1.dataset_cache_hits == st_unrelated0.dataset_cache_hits + 1);
+        const auto &scale2 = session->read_attribute_cached("/", "scale", attr_limits);
+        auto st_unrelated2 = session->stats();
+        CHECK(scale2.result_ok);
+        CHECK(st_unrelated2.attribute_read_executions ==
+              st_unrelated1.attribute_read_executions);
+        CHECK(st_unrelated2.attribute_cache_hits == st_unrelated1.attribute_cache_hits + 1);
+
+        // Refreshed group's child preview got invalidated and re-read.
+        const auto *new_entry = find_entry(*session->current_listing(), "response");
+        CHECK(new_entry != nullptr);
+        if (new_entry) {
+            auto st_prev0 = session->stats();
+            const auto p2 = session->preview_for_entry(*new_entry, true);
+            auto st_prev1 = session->stats();
+            CHECK(p2.kind != PreviewKind::Pending);
+            CHECK(st_prev1.dataset_read_executions == st_prev0.dataset_read_executions + 1);
+        }
+
+        // Refresh root group subtree: root attribute cache is refreshed too.
+        CHECK(session->navigate_to_path("/", error));
+        auto st_root0 = session->stats();
+        CHECK(session->refresh_location(error));
+        auto st_root1 = session->stats();
+        CHECK(st_root1.listing_calls == st_root0.listing_calls + 1);
+        const auto &scale3 = session->read_attribute_cached("/", "scale", attr_limits);
+        auto st_root2 = session->stats();
+        CHECK(scale3.result_ok);
+        CHECK(st_root2.attribute_read_executions == st_root1.attribute_read_executions + 1);
+    }
+
+    // Dataset refresh invalidates read/view/preview/attrs for that object and
+    // refreshes its parent listing without clearing unrelated datasets.
+    {
+        auto session = open_session_sample("ranges.h5");
+        CHECK(session->navigate_to_path("/paged_int32", error));
+        {
+            DatasetViewState &view = *session->dataset_view();
+            RangeViewState requested = view.range;
+            requested.start = 1500;
+            CHECK(session->set_dataset_range(requested, error));
+            CHECK_U64(view.read.data.i64.size(), 1000);
+            CHECK_I64(view.read.data.i64[0], 500);
+        }
+        // Unrelated cache entry.
+        const ReadLimits default_limits;
+        const auto &matrix_cached =
+            session->read_dataset_cached("/paged_single", {}, default_limits);
+        CHECK(matrix_cached.result_ok);
+        auto st_before_refresh = session->stats();
+        CHECK(session->refresh_location(error));
+        auto st_after_refresh = session->stats();
+        CHECK(session->location().path == "/paged_int32");
+        CHECK(session->dataset_view() != nullptr);
+        if (session->dataset_view()) {
+            CHECK(session->dataset_view()->range.start == 0);
+            CHECK(session->dataset_view()->plan.pre_state == ReadState::Success);
+            CHECK_I64(session->dataset_view()->read.data.i64[0], -1000);
+        }
+        CHECK(st_after_refresh.listing_calls == st_before_refresh.listing_calls + 1);
+        CHECK(st_after_refresh.dataset_read_executions ==
+              st_before_refresh.dataset_read_executions + 1);
+        // Old range read cache was invalidated.
+        auto st_reread0 = session->stats();
+        RangeViewState requested = session->dataset_view()->range;
+        requested.start = 1500;
+        CHECK(session->set_dataset_range(requested, error));
+        auto st_reread1 = session->stats();
+        CHECK(st_reread1.dataset_read_executions == st_reread0.dataset_read_executions + 1);
+        // Unrelated dataset cache still hits.
+        auto st_other0 = session->stats();
+        const auto &other_again =
+            session->read_dataset_cached("/paged_single", {}, default_limits);
+        auto st_other1 = session->stats();
+        CHECK(other_again.result_ok);
+        CHECK(st_other1.dataset_read_executions == st_other0.dataset_read_executions);
+        CHECK(st_other1.dataset_cache_hits == st_other0.dataset_cache_hits + 1);
+    }
+
+    // Attribute refresh invalidates only that object's attribute caches.
+    {
+        auto session = open_session_sample("containers.h5");
+        CHECK(session->navigate_to_path("/annotated_scalar", error));
+        DatasetViewState &view = *session->dataset_view();
+        const auto &attrs0 = session->ensure_attributes("/annotated_scalar");
+        CHECK(attrs0.loaded && !attrs0.failed);
+        const AttributeInfo *unit = nullptr;
+        for (const auto &attr : attrs0.list.attributes) {
+            if (attr.name == "unit") unit = &attr;
+        }
+        CHECK(unit != nullptr);
+        if (unit) {
+            const auto p0 = session->attribute_preview("/annotated_scalar", *unit, true);
+            CHECK(p0.kind == PreviewKind::Text);
+            CHECK_TEXT(p0.full_value, "m/s");
+        }
+        // Dataset value cache exists and should survive attribute-only refresh.
+        const auto &val0 =
+            session->read_dataset_cached("/annotated_scalar", view.plan.selection,
+                                         view.plan.limits);
+        CHECK(val0.result_ok && val0.read.state == ReadState::Success);
+        auto st_before = session->stats();
+        CHECK(session->refresh_attributes("/annotated_scalar", error));
+        CHECK(error.empty());
+        auto st_after_refresh = session->stats();
+        const auto &attrs1 = session->ensure_attributes("/annotated_scalar");
+        CHECK(attrs1.loaded && !attrs1.failed);
+        const AttributeInfo *unit1 = nullptr;
+        for (const auto &attr : attrs1.list.attributes) {
+            if (attr.name == "unit") unit1 = &attr;
+        }
+        CHECK(unit1 != nullptr);
+        auto st_attr0 = session->stats();
+        if (unit1) {
+            const auto p1 = session->attribute_preview("/annotated_scalar", *unit1, true);
+            CHECK(p1.kind == PreviewKind::Text);
+            CHECK_TEXT(p1.full_value, "m/s");
+        }
+        auto st_attr1 = session->stats();
+        CHECK(st_attr1.attribute_read_executions >= st_attr0.attribute_read_executions + 1);
+        CHECK(st_after_refresh.attribute_read_executions >=
+              st_before.attribute_read_executions); // metadata refresh does not over-read
+        // Dataset value cache survived.
+        auto st_val0 = session->stats();
+        const auto &val1 =
+            session->read_dataset_cached("/annotated_scalar", view.plan.selection,
+                                         view.plan.limits);
+        auto st_val1 = session->stats();
+        CHECK(val1.result_ok);
+        CHECK(st_val1.dataset_read_executions == st_val0.dataset_read_executions);
+        CHECK(st_val1.dataset_cache_hits == st_val0.dataset_cache_hits + 1);
+
+        // Refreshing attributes on another object must not touch the dataset.
+        CHECK(session->navigate_to_path("/", error));
+        CHECK(session->refresh_attributes("/", error));
+        CHECK(error.empty());
+        auto st_val2 = session->stats();
+        const auto &val2 =
+            session->read_dataset_cached("/annotated_scalar", view.plan.selection,
+                                         view.plan.limits);
+        auto st_val3 = session->stats();
+        CHECK(val2.result_ok);
+        CHECK(st_val3.dataset_read_executions == st_val2.dataset_read_executions);
+    }
+}
+
+void test_selection_boundaries_and_resources() {
+    using namespace h5b::core;
+    using namespace h5b::doc;
+    // Core selection boundary checks use subtraction-based validation.
+    {
+        auto file = open_sample("ranges.h5");
+        ReadLimits limits;
+        auto r = file.read_dataset("/paged_int32", {{2500}, {1}}, limits);
+        CHECK(r.ok());
+        if (r.ok()) {
+            CHECK(r.value().state == ReadState::Success);
+            CHECK_I64(r.value().data.i64[0], 1500);
+        }
+        auto out_of_range = file.read_dataset("/paged_int32", {{2501}, {1}}, limits);
+        CHECK(out_of_range.ok());
+        if (out_of_range.ok()) CHECK(out_of_range.value().state == ReadState::Error);
+
+        auto huge_start =
+            file.read_dataset("/paged_int32", {{UINT64_MAX}, {1}}, limits);
+        CHECK(huge_start.ok());
+        if (huge_start.ok()) CHECK(huge_start.value().state == ReadState::Error);
+
+        auto huge_count =
+            file.read_dataset("/paged_int32", {{5}, {UINT64_MAX}}, limits);
+        CHECK(huge_count.ok());
+        if (huge_count.ok()) CHECK(huge_count.value().state == ReadState::Error);
+
+        auto zero_count = file.read_dataset("/paged_int32", {{0}, {0}}, limits);
+        CHECK(zero_count.ok());
+        if (zero_count.ok()) CHECK(zero_count.value().state == ReadState::Empty);
+    }
+
+    // Closing a session releases HDF5 file/object handles.
+    {
+        auto count_open_objects = []() -> ssize_t {
+            return H5Fget_obj_count(static_cast<hid_t>(H5F_OBJ_ALL), H5F_OBJ_ALL);
+        };
+        const ssize_t baseline = count_open_objects();
+        {
+            auto session = open_session_sample("ranges.h5");
+            std::string error;
+            CHECK(session->navigate_to_path("/slice_5d_uint16", error));
+            CHECK(session->dataset_view() != nullptr);
+            (void)session->preview_for_location(true);
+            (void)session->ensure_attributes("/");
+            session->toggle_tree_node("/slice_5d_uint16");
+        }
+        CHECK_U64(static_cast<uint64_t>(count_open_objects()),
+                  static_cast<uint64_t>(baseline));
+    }
+}
+
 } // namespace
 
 int main() {
     std::cout << "HDF5 " << h5b::core::hdf5_version_string() << " core tests\n";
     std::vector<std::pair<std::string, std::string>> snapshots;
-    for (const char *name : {"basic.h5", "types.h5", "containers.h5", "special.h5",
-                             "vds_source.h5"}) {
+    for (const char *name : {"basic.h5", "types.h5", "containers.h5", "ranges.h5",
+                             "special.h5", "vds_source.h5"}) {
         const std::string path = sample_path(name);
         snapshots.emplace_back(path, read_whole_file(path));
     }
     test_paths();
+    test_platform_path_helpers();
     test_text_and_format();
     test_open_errors();
     test_basic_file();
@@ -1807,6 +3087,11 @@ int main() {
     test_session_cycles_and_autopreview();
     test_content_plans();
     test_session_cache_retry_after_preview_budget();
+    test_range_model();
+    test_ranges_file_paging();
+    test_ranges_file_matrix_and_slices();
+    test_cache_invalidation_and_stats();
+    test_selection_boundaries_and_resources();
     test_files_remain_readonly(snapshots);
     std::error_code ec;
     std::filesystem::remove("/tmp/h5b_test_not_hdf5.txt", ec);

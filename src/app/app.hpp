@@ -3,6 +3,7 @@
 #include "core/model.hpp"
 #include "document/session.hpp"
 
+#include <array>
 #include <memory>
 #include <string>
 #include <vector>
@@ -37,6 +38,20 @@ struct TextViewState {
     std::string json_formatted_text;
     std::string input_buffer;
     std::string input_buffer_tag;
+};
+
+// Text buffers for H03 range inputs. Values are parsed and applied only on
+// Enter / "应用" / range navigation actions, never on each keystroke.
+struct RangeUiDraft {
+    static constexpr size_t kFieldSize = 32;
+    std::string key;
+    std::string error;
+    std::array<char, kFieldSize> start_1d{};
+    std::array<char, kFieldSize> row_start{};
+    std::array<char, kFieldSize> row_count{};
+    std::array<char, kFieldSize> col_start{};
+    std::array<char, kFieldSize> col_count{};
+    std::vector<std::array<char, kFieldSize>> fixed;
 };
 
 struct App {
@@ -86,6 +101,9 @@ struct App {
     std::string table_selection_location;
     std::string table_selection_key;
     size_t table_selection_index = 0;
+
+    // H03 range input draft (keyed by session id + dataset path).
+    RangeUiDraft range_draft;
 
     // Drag & drop queue filled by the GLFW callback.
     std::vector<std::string> dropped_paths;

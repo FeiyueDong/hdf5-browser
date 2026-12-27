@@ -211,6 +211,75 @@ def write_containers(path: Path) -> None:
         f.create_virtual_dataset("vds_blocked", layout)
 
 
+def write_ranges(path: Path) -> None:
+    """H03 range browsing samples: paging, matrix windows and N-D slices."""
+    with h5py.File(path, "w") as f:
+        f.attrs["kind"] = "ranges"
+
+        # 1D paging: signed, unsigned 64-bit precision, special floats, tiny/exact pages.
+        f.create_dataset(
+            "paged_int32",
+            data=(np.arange(2501, dtype=np.int32) - np.int32(1000)),
+        )
+        base_u64 = np.uint64(1 << 63)
+        f.create_dataset(
+            "paged_uint64",
+            data=base_u64 + np.arange(2500, dtype=np.uint64) * np.uint64(7) + np.uint64(3),
+        )
+        f64 = np.arange(1200, dtype=np.float64) * 0.25
+        f64[0] = np.nan
+        f64[1] = np.inf
+        f64[2] = -np.inf
+        f64[3] = -0.0
+        f.create_dataset("paged_float64", data=f64)
+        f.create_dataset(
+            "paged_single",
+            data=np.array([-9007199254740993], dtype=np.int64),
+        )
+        f.create_dataset("paged_exact_512", data=np.arange(512, dtype=np.uint16))
+
+        # 2D matrix windows (chunked + compressed).
+        mat_f32 = np.arange(300 * 200, dtype=np.float32).reshape(300, 200)
+        f.create_dataset(
+            "matrix_300x200",
+            data=mat_f32,
+            chunks=(50, 40),
+            compression="gzip",
+            compression_opts=4,
+        )
+        rows = np.arange(150, dtype=np.float64)[:, None]
+        cols = np.arange(120, dtype=np.float64)[None, :]
+        mat_f64 = rows * 1000.0 + cols + 0.5
+        f.create_dataset(
+            "matrix_150x120_f64",
+            data=mat_f64,
+            chunks=(30, 25),
+            compression="gzip",
+            compression_opts=4,
+        )
+
+        # N-D slices.
+        i3, j3, k3 = np.indices((4, 5, 6), dtype=np.int32)
+        f.create_dataset("slice_3d_int32", data=i3 * 100 + j3 * 10 + k3)
+        i4, j4, k4, l4 = np.indices((3, 4, 5, 6), dtype=np.float32)
+        f.create_dataset(
+            "slice_4d_float32",
+            data=i4 * 1000 + j4 * 100 + k4 * 10 + l4,
+            chunks=(2, 2, 3, 3),
+            compression="gzip",
+        )
+        i5, j5, k5, l5, m5 = np.indices((2, 3, 4, 5, 6), dtype=np.uint16)
+        f.create_dataset(
+            "slice_5d_uint16",
+            data=i5 * 10000 + j5 * 1000 + k5 * 100 + l5 * 10 + m5,
+            chunks=(1, 2, 2, 3, 3),
+            compression="gzip",
+        )
+        a, b, c, d = np.indices((1, 5, 1, 6), dtype=np.int32)
+        f.create_dataset("slice_degenerate", data=b * 10 + d)
+        f.create_dataset("slice_zero_dim", shape=(2, 0, 3), dtype=np.float32)
+
+
 def write_large(outdir: Path) -> None:
     outdir.mkdir(parents=True, exist_ok=True)
     path = outdir / "large.h5"
@@ -271,6 +340,7 @@ def main() -> int:
     write_basic(samples_dir / "basic.h5")
     write_types(samples_dir / "types.h5")
     write_containers(samples_dir / "containers.h5")
+    write_ranges(samples_dir / "ranges.h5")
     generate_special(samples_dir)
     if args.large:
         write_large(ROOT / "tests" / "samples-large")

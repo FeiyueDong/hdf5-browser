@@ -226,6 +226,7 @@ std::string read_state_label(core::ReadState state) {
         case core::ReadState::Blocked: return "访问受限";
         case core::ReadState::Unsupported: return "暂不支持";
         case core::ReadState::OverBudget: return "超出预算";
+        case core::ReadState::InvalidRange: return "请求范围无效";
         case core::ReadState::Error: return "读取失败";
         case core::ReadState::NeedsExplicit: return "需要显式读取";
     }

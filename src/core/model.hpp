@@ -116,7 +116,16 @@ struct DataBuffer {
     uint64_t approximate_bytes() const;
 };
 
-enum class ReadState { Success, Empty, Blocked, Unsupported, OverBudget, Error, NeedsExplicit };
+enum class ReadState {
+    Success,
+    Empty,
+    Blocked,
+    Unsupported,
+    OverBudget,
+    InvalidRange,
+    Error,
+    NeedsExplicit,
+};
 
 struct ReadLimits {
     uint64_t max_elements = 2048;

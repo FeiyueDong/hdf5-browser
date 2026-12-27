@@ -1,6 +1,7 @@
 #include "browser/content_views.hpp"
 
 #include "browser/attribute_ui.hpp"
+#include "browser/range_ui.hpp"
 #include "browser/theme.hpp"
 #include "browser/value_views.hpp"
 #include "browser/widgets.hpp"
@@ -76,6 +77,17 @@ void draw_dataset_view(app::App &app, doc::FileSession &session) {
     const auto &plan = view->plan;
 
     const std::string view_key = "s" + std::to_string(session.id()) + "|ds|" + desc.path;
+    if (view->range.kind != viewer::RangeViewKind::None) {
+        // H03 numeric range browser: controls stay visible even when the
+        // requested range is invalid / over budget so it can be corrected.
+        draw_dataset_range_controls(app, session);
+        draw_planned_content(app, session,
+                             ContentViewIds{view_key, desc.path, "", "Dataset " + desc.path},
+                             info.type, info.space, plan, view->read_attempted, view->read,
+                             view->error, app.text_state, app.table_detail_text_state);
+        ImGui::PopID();
+        return;
+    }
     if (plan.pre_state != core::ReadState::Success ||
         plan.presentation == viewer::ContentPresentation::Property) {
         const float height = std::max(120.0f, ImGui::GetContentRegionAvail().y);

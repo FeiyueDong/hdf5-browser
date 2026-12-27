@@ -148,6 +148,18 @@ void draw_attributes_section(app::App &app, doc::FileSession &session,
         }
         ImGui::EndTable();
     }
+    ImGui::Spacing();
+    if (ImGui::SmallButton("刷新属性列表##attr_refresh")) {
+        std::string error;
+        if (session.refresh_attributes(object_path, error)) {
+            app.set_status("已刷新属性：" + object_path);
+        } else {
+            app.report_error("刷新属性失败：" + error);
+        }
+    }
+    if (ImGui::IsItemHovered()) {
+        wrapped_tooltip("仅重新读取该对象的属性元数据和属性值预览缓存；不影响其他对象缓存。", 360.0f);
+    }
     ImGui::PopID();
 }
 

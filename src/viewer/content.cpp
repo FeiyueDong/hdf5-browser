@@ -1,6 +1,7 @@
 #include "viewer/content.hpp"
 
 #include "viewer/format.hpp"
+#include "viewer/range_view.hpp"
 #include "viewer/text.hpp"
 
 #include <algorithm>
@@ -193,41 +194,8 @@ ContentPlan plan_dataset_content(const core::DatasetInfo &info) {
         return plan;
     }
 
-    // Numeric arrays.
-    if (rank >= 3) {
-        return failure_plan(
-            ContentPresentation::Property, ReadState::Unsupported,
-            "高维数值数组（" + std::to_string(rank) + " 维，形状 " + shape_note(space) +
-                "）：本轮仅展示元数据与形状，切片与完整浏览留待后续阶段。");
-    }
-    ContentPlan plan;
-    plan.presentation = ContentPresentation::NumericTable;
-    plan.limits = base_limits(cfg);
-    plan.selection.start.assign(static_cast<size_t>(rank), 0);
-    plan.selection.count.assign(static_cast<size_t>(rank), 0);
-    if (rank == 1) {
-        const uint64_t count = std::min<uint64_t>(space.dims[0], cfg.main_1d_elements);
-        plan.selection.count[0] = count;
-        plan.expected_elements = count;
-        plan.limits.max_elements = std::max<uint64_t>(1, count);
-    } else {
-        const uint64_t cols = std::min<uint64_t>(space.dims[1], cfg.main_matrix_cols);
-        const uint64_t rows = std::min<uint64_t>(
-            space.dims[0], std::min<uint64_t>(cfg.main_matrix_rows,
-                                              std::max<uint64_t>(1, cfg.main_matrix_elements /
-                                                                           std::max<uint64_t>(1, cols))));
-        plan.selection.count[0] = rows;
-        plan.selection.count[1] = cols;
-        plan.expected_elements = rows * cols;
-        plan.limits.max_elements = std::max<uint64_t>(2, cfg.main_matrix_elements);
-    }
-    uint64_t bytes = 0;
-    if (!multiply_u64(plan.expected_elements, type.size, bytes) || bytes > cfg.main_read_bytes) {
-        return failure_plan(ContentPresentation::Property, ReadState::OverBudget,
-                            "读取范围需要超过 1 MiB 内存。");
-    }
-    plan.selection_is_partial = !simple_selection_is_full(space, plan.selection);
-    return plan;
+    // Numeric arrays (rank 1..N): paged / matrix window / generic 2D slice.
+    return plan_dataset_range(info, default_range_state(info));
 }
 
 ContentPlan plan_dataset_preview(const core::DatasetInfo &info) {
@@ -454,6 +422,8 @@ ObjectPreview make_state_preview(ReadState state, const std::string &message) {
             return make_state_preview(PreviewKind::Unsupported, "暂不支持", message, false);
         case ReadState::OverBudget:
             return make_state_preview(PreviewKind::OverBudget, "超出预算", message, false);
+        case ReadState::InvalidRange:
+            return make_state_preview(PreviewKind::Error, "范围无效", message, true);
         case ReadState::NeedsExplicit:
             return make_state_preview(PreviewKind::NeedsExplicit, "需显式读取", message, false);
         case ReadState::Error:

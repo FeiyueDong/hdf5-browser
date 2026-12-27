@@ -3,6 +3,7 @@
 #include "core/model.hpp"
 #include "core/space.hpp"
 #include "core/types.hpp"
+#include "viewer/range_types.hpp"
 
 #include <cstdint>
 #include <string>
@@ -18,7 +19,7 @@ struct BudgetConfig {
     size_t list_vlen_alloc_bytes = 64 * 1024;
 
     // Main dataset viewer budgets.
-    size_t main_1d_elements = 1024;
+    size_t main_1d_elements = 1024; // legacy H02 preview/attribute helper value
     size_t main_matrix_rows = 64;
     size_t main_matrix_cols = 32;
     size_t main_matrix_elements = 2048;
@@ -26,6 +27,13 @@ struct BudgetConfig {
     size_t main_vlen_string_elements = 64;
     size_t main_read_bytes = 1 << 20;
     size_t main_vlen_alloc_bytes = 1 << 20;
+
+    // H03 range viewer budgets/defaults (all numeric dataset reads).
+    size_t page_1d_default_elements = 1000;
+    size_t matrix_default_rows = 100;
+    size_t matrix_default_cols = 50;
+    size_t range_max_elements = 8192; // single window/read element budget
+    size_t range_max_cols = 256;      // protects the GUI table from huge column counts
 
     // Attribute budgets.
     size_t attr_preview_elements = 8;
@@ -59,6 +67,9 @@ struct ContentPlan {
     bool requires_explicit = false;
     bool selection_is_partial = false;
     uint64_t expected_elements = 0;
+    // H03 range browsing info (None for scalar/strings/attributes/property).
+    RangeViewKind range_kind = RangeViewKind::None;
+    RangeWindowInfo window;
 };
 
 ContentPlan plan_dataset_content(const core::DatasetInfo &info);

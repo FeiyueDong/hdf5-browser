@@ -3,6 +3,7 @@
 #include "core/file.hpp"
 #include "core/model.hpp"
 #include "viewer/content.hpp"
+#include "viewer/range_view.hpp"
 
 #include <list>
 #include <memory>
@@ -42,18 +43,47 @@ struct AttributeState {
 
 struct ReadCacheEntry {
     bool result_ok = false;
+    bool is_attribute = false;
+    std::string object_path;
     core::DataRead read;
     std::string error;
     uint64_t bytes = 0;
     uint64_t stamp = 0;
 };
 
+struct PreviewCacheEntry {
+    std::string path;
+    viewer::ObjectPreview preview;
+};
+
+struct AttributePreviewCacheEntry {
+    std::string path;
+    std::string name;
+    viewer::ObjectPreview preview;
+};
+
 struct DatasetViewState {
     std::shared_ptr<core::DatasetInfo> info;
     viewer::ContentPlan plan;
+    viewer::RangeViewState range; // interactive range state (kind None when not applicable)
     bool read_attempted = false;
     core::DataRead read;
     std::string error;
+};
+
+// Small observability counters for tests / diagnostics (no HDF5/content is
+// logged). Useful to confirm cache hits, page revisits and refresh behavior.
+struct SessionStats {
+    uint64_t listing_calls = 0;
+    uint64_t dataset_read_requests = 0;
+    uint64_t dataset_read_executions = 0;
+    uint64_t dataset_cache_hits = 0;
+    uint64_t attribute_read_requests = 0;
+    uint64_t attribute_read_executions = 0;
+    uint64_t attribute_cache_hits = 0;
+    uint64_t cache_evictions = 0;
+    uint64_t preview_cache_hits = 0;
+    uint64_t preview_cache_misses = 0;
 };
 
 // Result of filtering and sorting a group listing. Pointers remain valid while
@@ -91,6 +121,16 @@ public:
     bool go_forward(std::string &error);
     bool go_up(std::string &error);
     bool refresh_location(std::string &error);
+    // Re-fetches attribute metadata and previews for one object only.
+    bool refresh_attributes(const std::string &object_path, std::string &error);
+
+    // Applies a validated range state to the current Dataset location. On an
+    // invalid / over-budget request the view keeps the requested state and its
+    // plan error state (no HDF5 read is performed) and returns false.
+    bool set_dataset_range(const viewer::RangeViewState &requested, std::string &error);
+
+    const SessionStats &stats() const { return stats_; }
+    void reset_stats() { stats_ = SessionStats{}; }
 
     // Selection inside the current Group.
     bool select_entry(const std::string &path, std::string &error);
@@ -157,8 +197,13 @@ private:
                                                   const std::shared_ptr<core::DatasetInfo> &info,
                                                   bool on_demand);
     void put_listing_cache(const std::string &path, std::shared_ptr<core::GroupListing> listing);
-    void put_preview_cache(const std::string &key, const viewer::ObjectPreview &preview);
+    void put_preview_cache(const std::string &path, const viewer::ObjectPreview &preview);
     bool find_entry(const std::string &path, const core::ObjectEntry *&out) const;
+    void invalidate_group_refresh(const std::string &root);
+    void invalidate_object_caches(const std::string &path);
+    void invalidate_attribute_caches(const std::string &object_path);
+    bool reload_parent_listing_after_object_refresh(const std::string &object_path,
+                                                   std::string &error);
     bool can_spend_auto_preview_bytes(uint64_t estimate) const;
     void spend_auto_preview(uint64_t bytes);
     bool can_spend_auto_attribute_bytes(uint64_t estimate) const;
@@ -188,9 +233,10 @@ private:
     std::unordered_map<std::string, std::shared_ptr<DatasetViewState>> dataset_views_;
 
     std::unordered_map<std::string, TreeNodeState> tree_nodes_;
-    std::unordered_map<std::string, viewer::ObjectPreview> preview_cache_;
-    std::unordered_map<std::string, viewer::ObjectPreview> attribute_preview_cache_;
+    std::unordered_map<std::string, PreviewCacheEntry> preview_cache_;
+    std::unordered_map<std::string, AttributePreviewCacheEntry> attribute_preview_cache_;
     std::unordered_map<std::string, AttributeState> attribute_states_;
+    SessionStats stats_;
 
     // Data read cache.
     std::unordered_map<std::string, ReadCacheEntry> read_cache_;
