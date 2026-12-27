@@ -10,6 +10,7 @@
 #include <cstring>
 #include <filesystem>
 #include <limits>
+#include <new>
 #include <set>
 #include <sstream>
 #include <utility>
@@ -1330,6 +1331,370 @@ DataRead read_values(bool is_attribute, hid_t object_id, hid_t type_id, hid_t sp
     return out;
 }
 
+hid_t native_integer_type(IntSign sign, size_t size) {
+    const bool is_signed = sign == IntSign::Signed;
+    switch (size) {
+        case 1: return is_signed ? H5T_NATIVE_INT8 : H5T_NATIVE_UINT8;
+        case 2: return is_signed ? H5T_NATIVE_INT16 : H5T_NATIVE_UINT16;
+        case 4: return is_signed ? H5T_NATIVE_INT32 : H5T_NATIVE_UINT32;
+        case 8: return is_signed ? H5T_NATIVE_INT64 : H5T_NATIVE_UINT64;
+        default: return -1;
+    }
+}
+
+std::string compound_field_reason(const std::string &name, const std::string &reason) {
+    return "字段 '" + name + "' 不可读取：" + reason;
+}
+
+CompoundRead read_compound_values(bool is_attribute, hid_t object_id, hid_t type_id,
+                                  hid_t space_id, const TypeInfo &ti, const SpaceInfo &sp,
+                                  const CompoundSelection &selection, const ReadLimits &limits) {
+    using core::CompoundFieldBuffer;
+    using core::CompoundRead;
+    using core::ReadState;
+
+    if (ti.type_class != TypeClass::Compound) {
+        return CompoundRead::failure(ReadState::Unsupported, "对象不是 Compound 类型");
+    }
+    if (sp.space_class == SpaceClass::Unknown) {
+        return CompoundRead::failure(ReadState::Error, "数据空间信息无效");
+    }
+    if (sp.count_overflow) {
+        return CompoundRead::failure(ReadState::Unsupported, "数据空间元素数量超出可计算范围");
+    }
+    if (sp.is_null()) {
+        return CompoundRead::failure(ReadState::Empty, "Null Dataspace：对象没有数据空间");
+    }
+    if (sp.is_simple() && sp.element_count == 0) {
+        return CompoundRead::failure(ReadState::Empty, "空数组：元素数量为 0");
+    }
+    if (sp.space_class != SpaceClass::Scalar && sp.space_class != SpaceClass::Simple) {
+        return CompoundRead::failure(ReadState::Unsupported, "无法识别的数据空间类别");
+    }
+    const bool scalar_space = sp.is_scalar();
+    if (!scalar_space && (sp.rank != 1 || sp.dims.size() != 1)) {
+        return CompoundRead::failure(
+            ReadState::Unsupported,
+            "仅支持 Scalar 或 Rank 1 的 Compound 记录读取（Rank 2+ 仅展示完整结构与 Shape）");
+    }
+    const uint64_t total_records = scalar_space ? 1 : sp.dims[0];
+
+    // Validate fields: reject duplicates, unknown names and unsupported types.
+    // The complete type structure is preserved separately in TypeInfo.
+    struct SelectedField {
+        const TypeMember *member = nullptr;
+        CompoundMemberSupport support;
+        uint64_t mem_offset = 0;
+        int h5_index = -1;
+    };
+    std::vector<SelectedField> selected;
+    selected.reserve(selection.fields.size());
+    std::set<std::string> seen;
+    for (const std::string &name : selection.fields) {
+        if (!seen.insert(name).second) {
+            return CompoundRead::failure(ReadState::Error, "选择字段重复：" + name);
+        }
+        const TypeMember *found = nullptr;
+        for (const auto &member : ti.members) {
+            if (member.name == name) {
+                found = &member;
+                break;
+            }
+        }
+        if (!found) {
+            return CompoundRead::failure(ReadState::Error, "未知字段：" + name);
+        }
+        if (!found->type) {
+            return CompoundRead::failure(ReadState::Unsupported,
+                                         compound_field_reason(name, "成员类型描述缺失"));
+        }
+        CompoundMemberSupport support = analyze_compound_member(*found->type);
+        if (!support.readable) {
+            return CompoundRead::failure(ReadState::Unsupported,
+                                         compound_field_reason(name, support.reason));
+        }
+        SelectedField field;
+        field.member = found;
+        field.support = support;
+        clear_hdf5_errors();
+        field.h5_index = H5Tget_member_index(type_id, name.c_str());
+        if (field.h5_index < 0) {
+            (void)take_hdf5_error();
+            return CompoundRead::failure(ReadState::Error,
+                                         "无法在文件类型中按名称匹配成员 '" + name + "'");
+        }
+        selected.push_back(field);
+    }
+
+    // Empty field selection is valid and never issues an HDF5 read.
+    if (selected.empty()) {
+        CompoundRead out;
+        out.state = ReadState::Success;
+        out.total_records = total_records;
+        out.start = 0;
+        out.count = 0;
+        out.scalar_space = scalar_space;
+        return out;
+    }
+
+    uint64_t start = 0;
+    uint64_t count = 0;
+    if (is_attribute) {
+        if (selection.start != 0 ||
+            (selection.count != 0 && selection.count != total_records)) {
+            return CompoundRead::failure(ReadState::Error, "Attribute 不支持局部范围读取");
+        }
+        start = 0;
+        count = total_records;
+    } else if (scalar_space) {
+        if (selection.start != 0 || selection.count > 1) {
+            return CompoundRead::failure(ReadState::Error, "标量 Compound 不接受该切片选择");
+        }
+        start = 0;
+        count = 1;
+    } else {
+        if (selection.start > total_records ||
+            selection.count > total_records - selection.start) {
+            return CompoundRead::failure(ReadState::Error, "读取范围超出数据空间边界");
+        }
+        if (selection.count == 0) {
+            return CompoundRead::failure(ReadState::Empty, "读取范围为空（0 个元素）");
+        }
+        start = selection.start;
+        count = selection.count;
+    }
+    if (count == 0) {
+        return CompoundRead::failure(ReadState::Empty, "读取范围为空（0 个元素）");
+    }
+
+    std::vector<size_t> memory_sizes;
+    std::vector<size_t> result_sizes;
+    memory_sizes.reserve(selected.size());
+    result_sizes.reserve(selected.size());
+    for (const auto &field : selected) {
+        memory_sizes.push_back(field.support.memory_size);
+        result_sizes.push_back(field.support.result_size);
+    }
+    CompoundMemoryLayout layout;
+    if (!compute_compound_memory_layout(memory_sizes, result_sizes, count, layout)) {
+        return CompoundRead::failure(ReadState::OverBudget, "Compound 读取内存大小计算溢出");
+    }
+    if (limits.max_elements != 0 && count > limits.max_elements) {
+        return CompoundRead::failure(
+            ReadState::OverBudget,
+            "Compound 读取记录数量 " + std::to_string(count) + " 超过单次上限 " +
+                std::to_string(limits.max_elements));
+    }
+    if (limits.max_bytes != 0 && layout.total_bytes > limits.max_bytes) {
+        return CompoundRead::failure(
+            ReadState::OverBudget,
+            "Compound 读取需要 " + std::to_string(layout.total_bytes) +
+                " 字节（临时记录缓冲 " + std::to_string(layout.temporary_bytes) +
+                " 字节 + 字段结果缓冲 " + std::to_string(layout.final_bytes) +
+                " 字节），超过上限 " + std::to_string(limits.max_bytes) + " 字节");
+    }
+    if (layout.record_size == 0 ||
+        layout.record_size > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) ||
+        layout.temporary_bytes > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) ||
+        count > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+        return CompoundRead::failure(ReadState::Error, "Compound 读取大小超出平台索引范围");
+    }
+
+    // Compute memory offsets and build a temporary memory Compound type.
+    DatatypeHandle mem_type(H5Tcreate(H5T_COMPOUND, static_cast<size_t>(layout.record_size)));
+    if (!mem_type) {
+        return CompoundRead::failure(ReadState::Error,
+                                     read_error_with_detail("无法创建内存 Compound 类型",
+                                                            take_hdf5_error()));
+    }
+    uint64_t offset = 0;
+    for (auto &field : selected) {
+        field.mem_offset = offset;
+        offset += static_cast<uint64_t>(field.support.memory_size);
+
+        clear_hdf5_errors();
+        DatatypeHandle file_member(H5Tget_member_type(type_id,
+                                                      static_cast<unsigned>(field.h5_index)));
+        if (!file_member) {
+            return CompoundRead::failure(ReadState::Error,
+                                         read_error_with_detail("无法读取文件成员类型",
+                                                                take_hdf5_error()));
+        }
+        DatatypeHandle owned_mem_member;
+        hid_t mem_member = -1;
+        const TypeInfo &member_type = *field.member->type;
+        if (field.support.kind == ValueKind::String) {
+            owned_mem_member.reset(H5Tcopy(file_member.get()));
+            if (!owned_mem_member) {
+                return CompoundRead::failure(ReadState::Error,
+                                             read_error_with_detail("无法创建固定字符串内存类型",
+                                                                    take_hdf5_error()));
+            }
+            mem_member = owned_mem_member.get();
+        } else if (field.support.kind == ValueKind::Float32) {
+            mem_member = H5T_NATIVE_FLOAT;
+        } else if (field.support.kind == ValueKind::Float64) {
+            mem_member = H5T_NATIVE_DOUBLE;
+        } else if (field.support.kind == ValueKind::Int64 ||
+                   field.support.kind == ValueKind::UInt64) {
+            const TypeInfo *base = member_type.type_class == TypeClass::Enum
+                                       ? (member_type.super ? member_type.super.get() : nullptr)
+                                       : &member_type;
+            if (!base) {
+                return CompoundRead::failure(ReadState::Error, "Enum 基础类型无效");
+            }
+            mem_member = native_integer_type(base->sign, base->size);
+            if (mem_member < 0) {
+                return CompoundRead::failure(ReadState::Error, "无法确定原生整数内存类型");
+            }
+        } else {
+            return CompoundRead::failure(ReadState::Unsupported, "不支持的 Compound 成员类型");
+        }
+        clear_hdf5_errors();
+        if (H5Tinsert(mem_type.get(), field.member->name.c_str(),
+                      static_cast<size_t>(field.mem_offset), mem_member) < 0) {
+            return CompoundRead::failure(ReadState::Error,
+                                         read_error_with_detail("构建内存 Compound 成员失败",
+                                                                take_hdf5_error()));
+        }
+    }
+
+    DataspaceHandle mem_space;
+    DataspaceHandle file_space;
+    if (scalar_space) {
+        mem_space.reset(H5Screate(H5S_SCALAR));
+    } else {
+        const hsize_t dims[1] = {static_cast<hsize_t>(count)};
+        mem_space.reset(H5Screate_simple(1, dims, nullptr));
+    }
+    if (!mem_space) {
+        return CompoundRead::failure(ReadState::Error,
+                                     read_error_with_detail("无法创建内存数据空间",
+                                                            take_hdf5_error()));
+    }
+    if (!is_attribute) {
+        clear_hdf5_errors();
+        file_space.reset(H5Scopy(space_id));
+        if (!file_space) {
+            return CompoundRead::failure(ReadState::Error,
+                                         read_error_with_detail("无法复制文件数据空间",
+                                                                take_hdf5_error()));
+        }
+        if (!scalar_space) {
+            const hsize_t hstart[1] = {static_cast<hsize_t>(start)};
+            const hsize_t hcount[1] = {static_cast<hsize_t>(count)};
+            clear_hdf5_errors();
+            if (H5Sselect_hyperslab(file_space.get(), H5S_SELECT_SET, hstart, nullptr, hcount,
+                                    nullptr) < 0) {
+                return CompoundRead::failure(ReadState::Error,
+                                             read_error_with_detail("选择 Compound 数据范围失败",
+                                                                    take_hdf5_error()));
+            }
+        }
+    }
+
+    CompoundRead out;
+    out.state = ReadState::Success;
+    out.total_records = total_records;
+    out.start = start;
+    out.count = count;
+    out.scalar_space = scalar_space;
+
+    try {
+        std::vector<unsigned char> temp(static_cast<size_t>(layout.temporary_bytes), 0);
+        clear_hdf5_errors();
+        herr_t rc = -1;
+        if (is_attribute) {
+            rc = H5Aread(object_id, mem_type.get(), temp.data());
+        } else {
+            rc = H5Dread(object_id, mem_type.get(), mem_space.get(), file_space.get(),
+                         H5P_DEFAULT, temp.data());
+        }
+        if (rc < 0) {
+            const std::string detail = take_hdf5_error();
+            return CompoundRead::failure(
+                ReadState::Error, read_error_with_detail("读取 Compound 数据失败", detail));
+        }
+
+        out.fields.reserve(selected.size());
+        const size_t n = static_cast<size_t>(count);
+        const size_t record_size = static_cast<size_t>(layout.record_size);
+        for (const auto &field : selected) {
+            CompoundFieldBuffer buffer;
+            buffer.name = field.member->name;
+            buffer.type = *field.member->type;
+            buffer.data.kind = field.support.kind;
+            buffer.data.scalar = scalar_space;
+            if (!scalar_space) buffer.data.selection_dims = {count};
+            const unsigned char *base = temp.data() + static_cast<size_t>(field.mem_offset);
+
+            if (field.support.kind == ValueKind::String) {
+                const size_t size = field.member->type->size;
+                buffer.data.strings.resize(n);
+                for (size_t i = 0; i < n; ++i) {
+                    const unsigned char *src = base + i * record_size;
+                    std::string raw(size, '\0');
+                    std::memcpy(raw.data(), src, size);
+                    buffer.data.strings[i] = std::move(raw);
+                }
+            } else if (field.support.kind == ValueKind::Int64) {
+                buffer.data.i64.resize(n);
+                const size_t size = field.support.memory_size;
+                for (size_t i = 0; i < n; ++i) {
+                    const unsigned char *src = base + i * record_size;
+                    int64_t value = 0;
+                    switch (size) {
+                        case 1: { int8_t v = 0; std::memcpy(&v, src, 1); value = v; break; }
+                        case 2: { int16_t v = 0; std::memcpy(&v, src, 2); value = v; break; }
+                        case 4: { int32_t v = 0; std::memcpy(&v, src, 4); value = v; break; }
+                        case 8: { std::memcpy(&value, src, 8); break; }
+                        default: return CompoundRead::failure(ReadState::Error,
+                                                               "不支持的整数内存宽度");
+                    }
+                    buffer.data.i64[i] = value;
+                }
+            } else if (field.support.kind == ValueKind::UInt64) {
+                buffer.data.u64.resize(n);
+                const size_t size = field.support.memory_size;
+                for (size_t i = 0; i < n; ++i) {
+                    const unsigned char *src = base + i * record_size;
+                    uint64_t value = 0;
+                    switch (size) {
+                        case 1: { uint8_t v = 0; std::memcpy(&v, src, 1); value = v; break; }
+                        case 2: { uint16_t v = 0; std::memcpy(&v, src, 2); value = v; break; }
+                        case 4: { uint32_t v = 0; std::memcpy(&v, src, 4); value = v; break; }
+                        case 8: { std::memcpy(&value, src, 8); break; }
+                        default: return CompoundRead::failure(ReadState::Error,
+                                                               "不支持的整数内存宽度");
+                    }
+                    buffer.data.u64[i] = value;
+                }
+            } else if (field.support.kind == ValueKind::Float32) {
+                buffer.data.f32.resize(n);
+                for (size_t i = 0; i < n; ++i) {
+                    float value = 0.0f;
+                    std::memcpy(&value, base + i * record_size, sizeof(float));
+                    buffer.data.f32[i] = value;
+                }
+            } else if (field.support.kind == ValueKind::Float64) {
+                buffer.data.f64.resize(n);
+                for (size_t i = 0; i < n; ++i) {
+                    double value = 0.0;
+                    std::memcpy(&value, base + i * record_size, sizeof(double));
+                    buffer.data.f64[i] = value;
+                }
+            } else {
+                return CompoundRead::failure(ReadState::Unsupported,
+                                             "不支持的 Compound 成员类型");
+            }
+            out.fields.push_back(std::move(buffer));
+        }
+    } catch (const std::bad_alloc &) {
+        return CompoundRead::failure(ReadState::Error, "Compound 读取内存分配失败");
+    }
+    return out;
+}
+
 } // namespace
 
 Result<DataRead> File::read_dataset(const std::string &path, const DataSelection &selection,
@@ -1443,6 +1808,127 @@ Result<DataRead> File::read_attribute(const std::string &object_path,
     DataSelection selection = full_selection(sp);
     return Result<DataRead>::success(
         read_values(true, attr.get(), type.get(), space.get(), ti, sp, selection, limits));
+}
+
+Result<CompoundRead> File::read_compound(const std::string &path,
+                                         const CompoundSelection &selection,
+                                         const ReadLimits &limits) const {
+    ensure_hdf5_initialized();
+    if (!impl_ || !impl_->file) return Result<CompoundRead>::failure("文件会话无效");
+    const std::string normalized = normalize_hdf5_path(path);
+    if (normalized.empty()) {
+        return Result<CompoundRead>::failure("无效的 HDF5 绝对路径（必须以 / 开头）：" + path);
+    }
+    std::set<std::string> active;
+    std::vector<ObjectIdentity> prefixes;
+    auto resolved = resolve_absolute(impl_->file.get(), normalized, 0, active, &prefixes);
+    if (!resolved.ok()) return Result<CompoundRead>::failure(resolved.error());
+    if (has_duplicate_group_identity(impl_->file.get(), prefixes)) {
+        return Result<CompoundRead>::failure(
+            "检测到循环引用：访问路径重复经过同一 Group：" + normalized);
+    }
+    OpenedObject obj = resolved.take();
+    if (obj.kind != ObjectKind::Dataset || !obj.dataset) {
+        return Result<CompoundRead>::failure("对象不是 Dataset：" + normalized);
+    }
+
+    DatatypeHandle type(H5Dget_type(obj.dataset.get()));
+    DataspaceHandle space(H5Dget_space(obj.dataset.get()));
+    if (!type || !space) {
+        return Result<CompoundRead>::failure("无法读取 Dataset 类型或数据空间：" + normalized +
+                                             detail_suffix(take_hdf5_error()));
+    }
+    TypeInfo ti = describe_type_id(type.get());
+    SpaceInfo sp = describe_space_id(space.get());
+    if (ti.type_class != TypeClass::Compound) {
+        return Result<CompoundRead>::success(
+            CompoundRead::failure(ReadState::Unsupported, "对象不是 Compound 类型：" + normalized));
+    }
+
+    PlistHandle dcpl(H5Dget_create_plist(obj.dataset.get()));
+    if (dcpl) {
+        const H5D_layout_t layout = H5Pget_layout(dcpl.get());
+        if (layout == H5D_VIRTUAL) {
+            return Result<CompoundRead>::success(CompoundRead::failure(
+                ReadState::Blocked, "虚拟数据集（Virtual Dataset）默认仅展示元数据"));
+        }
+        clear_hdf5_errors();
+        if (H5Pget_external_count(dcpl.get()) > 0) {
+            return Result<CompoundRead>::success(CompoundRead::failure(
+                ReadState::Blocked, "原始数据存储位于外部文件，默认不读取内容"));
+        }
+        clear_hdf5_errors();
+        const int nfilters = H5Pget_nfilters(dcpl.get());
+        for (int i = 0; i < nfilters && i < 64; ++i) {
+            unsigned flags = 0;
+            size_t cd_nelmts = 64;
+            unsigned cd_values[64] = {};
+            char filter_name[256] = {};
+            unsigned filter_config = 0;
+            clear_hdf5_errors();
+            const H5Z_filter_t fid =
+                H5Pget_filter2(dcpl.get(), static_cast<unsigned>(i), &flags, &cd_nelmts,
+                               cd_values, sizeof(filter_name), filter_name, &filter_config);
+            if (fid < 0) {
+                (void)take_hdf5_error();
+                continue;
+            }
+            if (builtin_filter_name(static_cast<uint32_t>(fid)) == nullptr) {
+                return Result<CompoundRead>::success(CompoundRead::failure(
+                    ReadState::Blocked,
+                    "包含第三方或未知过滤器（" + std::to_string(static_cast<int>(fid)) +
+                        "），默认仅展示元数据"));
+            }
+        }
+    }
+
+    return Result<CompoundRead>::success(read_compound_values(
+        false, obj.dataset.get(), type.get(), space.get(), ti, sp, selection, limits));
+}
+
+Result<CompoundRead> File::read_compound_attribute(const std::string &object_path,
+                                                   const std::string &attribute_name,
+                                                   const CompoundSelection &selection,
+                                                   const ReadLimits &limits) const {
+    ensure_hdf5_initialized();
+    if (!impl_ || !impl_->file) return Result<CompoundRead>::failure("文件会话无效");
+    const std::string normalized = normalize_hdf5_path(object_path);
+    if (normalized.empty()) {
+        return Result<CompoundRead>::failure("无效的 HDF5 绝对路径（必须以 / 开头）：" +
+                                             object_path);
+    }
+    std::set<std::string> active;
+    std::vector<ObjectIdentity> prefixes;
+    auto resolved = resolve_absolute(impl_->file.get(), normalized, 0, active, &prefixes);
+    if (!resolved.ok()) return Result<CompoundRead>::failure(resolved.error());
+    if (has_duplicate_group_identity(impl_->file.get(), prefixes)) {
+        return Result<CompoundRead>::failure(
+            "检测到循环引用：访问路径重复经过同一 Group：" + normalized);
+    }
+    OpenedObject obj = resolved.take();
+    const hid_t loc = obj.object_id();
+    if (loc < 0) return Result<CompoundRead>::failure("对象不可读取：" + normalized);
+
+    clear_hdf5_errors();
+    AttributeHandle attr(H5Aopen(loc, attribute_name.c_str(), H5P_DEFAULT));
+    if (!attr) {
+        return Result<CompoundRead>::failure("无法打开属性 '" + attribute_name + "'：" +
+                                             normalized + detail_suffix(take_hdf5_error()));
+    }
+    DatatypeHandle type(H5Aget_type(attr.get()));
+    DataspaceHandle space(H5Aget_space(attr.get()));
+    if (!type || !space) {
+        return Result<CompoundRead>::failure("无法读取属性类型或数据空间：" + attribute_name +
+                                             detail_suffix(take_hdf5_error()));
+    }
+    const TypeInfo ti = describe_type_id(type.get());
+    const SpaceInfo sp = describe_space_id(space.get());
+    if (ti.type_class != TypeClass::Compound) {
+        return Result<CompoundRead>::success(CompoundRead::failure(
+            ReadState::Unsupported, "属性不是 Compound 类型：" + attribute_name));
+    }
+    return Result<CompoundRead>::success(read_compound_values(
+        true, attr.get(), type.get(), space.get(), ti, sp, selection, limits));
 }
 
 } // namespace h5b::core

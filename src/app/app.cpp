@@ -474,6 +474,7 @@ void App::apply_settings_runtime(const viewer::AppSettings &new_settings) {
     heatmap_ui.fit_key.clear();
     heatmap_ui.fit_pending = true;
     range_draft.error.clear();
+    compound_draft.error.clear();
     plot_draft.error.clear();
 }
 

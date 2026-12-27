@@ -148,6 +148,35 @@ struct DataRead {
     static DataRead failure(ReadState state, std::string message);
 };
 
+// Compound read selection. For a rank-1 Dataset, [start, start + count) is a
+// half-open record range; a scalar Dataset accepts start == 0 and count 0/1.
+// Attribute reads always read the whole attribute value (start must be 0 and
+// count is ignored when 0, otherwise it must equal the element count). An empty
+// `fields` vector is a valid empty selection that performs no HDF5 read.
+struct CompoundSelection {
+    uint64_t start = 0;
+    uint64_t count = 0;
+    std::vector<std::string> fields;
+};
+
+struct CompoundFieldBuffer {
+    std::string name;
+    TypeInfo type;
+    DataBuffer data;
+};
+
+struct CompoundRead {
+    ReadState state = ReadState::Error;
+    std::string message;
+    uint64_t total_records = 0;
+    uint64_t start = 0;
+    uint64_t count = 0;
+    bool scalar_space = false;
+    std::vector<CompoundFieldBuffer> fields;
+
+    static CompoundRead failure(ReadState state, std::string message);
+};
+
 struct AttributeInfo {
     std::string name;
     TypeInfo type;

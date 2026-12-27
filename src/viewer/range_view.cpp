@@ -84,6 +84,7 @@ uint64_t count_value(uint64_t rows, uint64_t cols, bool &overflow) {
 
 bool supports_range_view(const core::DatasetInfo &info) {
     if (info.content_read_blocked) return false;
+    if (info.type.type_class == core::TypeClass::Compound) return false;
     const auto value_kind = core::supported_value_kind(info.type);
     if (!value_kind || !is_numeric_value_kind(*value_kind)) return false;
     const SpaceInfo &space = info.space;
@@ -138,6 +139,10 @@ ContentPlan plan_dataset_range_impl(const core::DatasetInfo &info,
         return failure_plan(ReadState::Blocked,
                             info.content_block_reason.empty() ? "按访问策略仅展示元数据"
                                                               : info.content_block_reason);
+    }
+    if (type.type_class == core::TypeClass::Compound) {
+        return failure_plan(ReadState::Unsupported,
+                            "Compound 复合数据使用独立 Compound Viewer，不进入普通数值分页/切片视图。");
     }
     const auto value_kind = core::supported_value_kind(type);
     if (!value_kind || !is_numeric_value_kind(*value_kind)) {

@@ -68,4 +68,11 @@ DataRead DataRead::failure(ReadState state, std::string message) {
     return result;
 }
 
+CompoundRead CompoundRead::failure(ReadState state, std::string message) {
+    CompoundRead result;
+    result.state = state;
+    result.message = std::move(message);
+    return result;
+}
+
 } // namespace h5b::core

@@ -100,7 +100,10 @@ bool is_valid_heatmap_colormap(int colormap) {
 
 bool supports_heatmap_view(const core::DatasetInfo &info) {
     if (info.content_read_blocked) return false;
-    if (info.type.type_class == core::TypeClass::Enum) return false;
+    if (info.type.type_class == core::TypeClass::Enum ||
+        info.type.type_class == core::TypeClass::Compound) {
+        return false;
+    }
     const auto kind = core::supported_value_kind(info.type);
     if (!kind || !is_numeric_value_kind(*kind)) return false;
     const auto &space = info.space;
@@ -144,6 +147,11 @@ HeatmapPlan plan_heatmap_data(const core::DatasetInfo &info, const RangeViewStat
     if (info.type.type_class == core::TypeClass::Enum) {
         return heatmap_plan_error(ReadState::Unsupported,
                                   "Enum 枚举数据为离散类别，暂不支持热图视图。", range, info);
+    }
+    if (info.type.type_class == core::TypeClass::Compound) {
+        return heatmap_plan_error(ReadState::Unsupported,
+                                  "Compound 复合数据暂不支持热图视图（请使用独立 Compound 记录表格）。",
+                                  range, info);
     }
     const auto kind = core::supported_value_kind(info.type);
     if (!kind || !is_numeric_value_kind(*kind)) {

@@ -55,6 +55,15 @@ struct RangeUiDraft {
     std::vector<std::array<char, kFieldSize>> fixed;
 };
 
+// H04-4 Compound record start input and selected detail row draft.
+struct CompoundUiDraft {
+    static constexpr size_t kFieldSize = RangeUiDraft::kFieldSize;
+    std::string key;
+    std::string error;
+    std::array<char, kFieldSize> start{};
+    size_t selected_record = 0;
+};
+
 // H04-1 curve controls draft (keyed by session id + dataset path).
 struct PlotUiDraft {
     static constexpr size_t kFieldSize = RangeUiDraft::kFieldSize;
@@ -166,6 +175,9 @@ struct App {
 
     // H03 range input draft (keyed by session id + dataset path).
     RangeUiDraft range_draft;
+
+    // H04-4 Compound controls draft (keyed by session id + object path/attr).
+    CompoundUiDraft compound_draft;
 
     // H04-1/H04-2 curve controls + ImPlot view state.
     PlotUiDraft plot_draft;

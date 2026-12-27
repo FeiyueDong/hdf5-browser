@@ -512,6 +512,17 @@ def generate_enum_samples(samples_dir: Path) -> None:
     exe.unlink(missing_ok=True)
 
 
+def generate_compound_samples(samples_dir: Path) -> None:
+    exe = samples_dir / "gen_compound_samples"
+    src = ROOT / "scripts" / "gen_compound_samples.c"
+    if not compile_c_sample_generator(src, exe):
+        print("warning: no C compiler found; keeping existing compounds.h5 if present", file=sys.stderr)
+        return
+    target = samples_dir / "compounds.h5"
+    subprocess.check_call([str(exe), str(target)])
+    exe.unlink(missing_ok=True)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--large", action="store_true", help="also generate large samples")
@@ -527,6 +538,7 @@ def main() -> int:
     write_h04_2(samples_dir / "h04_2.h5")
     generate_special(samples_dir)
     generate_enum_samples(samples_dir)
+    generate_compound_samples(samples_dir)
     if args.large:
         write_large(ROOT / "tests" / "samples-large")
         write_plots_large(ROOT / "tests" / "samples-large")

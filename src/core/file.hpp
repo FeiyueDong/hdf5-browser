@@ -50,6 +50,19 @@ public:
                                     const std::string &attribute_name,
                                     const ReadLimits &limits) const;
 
+    // Reads selected top-level members of a Compound Dataset or Attribute with
+    // one H5Dread/H5Aread through a temporary memory Compound type. Scalar and
+    // Rank 1 Datasets are supported; Rank 2+ Datasets and Attributes return
+    // Unsupported (structure metadata only). All member offsets/layouts are
+    // converted by HDF5 by member name, never by reinterpreting file bytes.
+    Result<CompoundRead> read_compound(const std::string &path,
+                                       const CompoundSelection &selection,
+                                       const ReadLimits &limits) const;
+    Result<CompoundRead> read_compound_attribute(const std::string &object_path,
+                                                 const std::string &attribute_name,
+                                                 const CompoundSelection &selection,
+                                                 const ReadLimits &limits) const;
+
 private:
     struct Impl;
     explicit File(std::unique_ptr<Impl> impl);

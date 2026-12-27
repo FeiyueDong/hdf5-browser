@@ -1,5 +1,6 @@
 #include "browser/attribute_ui.hpp"
 
+#include "browser/compound_ui.hpp"
 #include "browser/theme.hpp"
 #include "browser/value_views.hpp"
 #include "browser/widgets.hpp"
@@ -270,10 +271,13 @@ void draw_attribute_dialog(app::App &app) {
     ImGui::TextColored(accent_color(), "属性内容");
     ImGui::Separator();
 
-    const viewer::ContentPlan base_plan = viewer::plan_attribute_content(*attr, true, false);
+    const bool is_compound = attr->type.type_class == core::TypeClass::Compound;
+    const viewer::ContentPlan base_plan =
+        is_compound ? viewer::ContentPlan{}
+                    : viewer::plan_attribute_content(*attr, true, false);
     const bool vlen_needs_explicit =
-        base_plan.pre_state == core::ReadState::NeedsExplicit && base_plan.requires_explicit &&
-        !dialog.explicit_granted;
+        !is_compound && base_plan.pre_state == core::ReadState::NeedsExplicit &&
+        base_plan.requires_explicit && !dialog.explicit_granted;
     if (vlen_needs_explicit) {
         ImGui::PushStyleColor(ImGuiCol_Text, warning_color());
         ImGui::PushTextWrapPos(0.0f);
@@ -293,7 +297,9 @@ void draw_attribute_dialog(app::App &app) {
     const float footer_height = ImGui::GetFrameHeightWithSpacing() + 8.0f;
     const float content_height = std::max(80.0f, ImGui::GetContentRegionAvail().y - footer_height);
     ImGui::BeginChild("##attr_content", ImVec2(0.0f, content_height), ImGuiChildFlags_Borders);
-    if (vlen_needs_explicit) {
+    if (is_compound) {
+        draw_compound_attribute_content(app, *session, dialog, *attr);
+    } else if (vlen_needs_explicit) {
         draw_info_box("##attr_not_read", "该可变长度属性尚未读取；点击上方“读取内容（显式请求）”后加载。");
     } else {
         const viewer::ContentPlan plan =

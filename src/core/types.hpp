@@ -86,6 +86,37 @@ std::optional<ValueKind> supported_value_kind(const TypeInfo &type);
 // type itself. Returns null for an Enum without a valid base type.
 const TypeInfo *value_base_type(const TypeInfo &type);
 
+// Top-level Compound member support analysis. Compound itself is never a
+// supported_value_kind(); members are analyzed individually so unsupported
+// members can be kept in the complete type description while other selected
+// members remain readable.
+struct CompoundMemberSupport {
+    bool readable = false;
+    ValueKind kind = ValueKind::Int64; // materialized DataBuffer kind
+    bool special_decode = false;       // Enum formatting or fixed-string decode
+    size_t memory_size = 0;            // bytes in the memory Compound member type
+    size_t result_size = 0;            // bytes in the distributed DataBuffer
+    std::string reason;                // concrete unsupported reason when !readable
+};
+
+CompoundMemberSupport analyze_compound_member(const TypeInfo &member_type);
+
+// Checked layout/budget estimate for one Compound read:
+//   record_size     = sum(member memory sizes)
+//   temporary_bytes = record_count * record_size
+//   final_bytes     = record_count * sum(member result sizes)
+//   total_bytes     = temporary_bytes + final_bytes
+// Returns false on any overflow without producing partial values.
+struct CompoundMemoryLayout {
+    uint64_t record_size = 0;
+    uint64_t temporary_bytes = 0;
+    uint64_t final_bytes = 0;
+    uint64_t total_bytes = 0;
+};
+bool compute_compound_memory_layout(const std::vector<size_t> &memory_sizes,
+                                    const std::vector<size_t> &result_sizes,
+                                    uint64_t record_count, CompoundMemoryLayout &out);
+
 // True if the type or any nested member/element uses variable-length storage.
 bool type_is_variable_size(const TypeInfo &type);
 

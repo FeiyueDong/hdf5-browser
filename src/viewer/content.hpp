@@ -53,6 +53,7 @@ enum class PreviewKind {
     Text,
     NumericArray,
     StringArray,
+    Compound,
     Empty,
     Link,
     Blocked,

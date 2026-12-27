@@ -1,6 +1,7 @@
 #include "browser/content_views.hpp"
 
 #include "browser/attribute_ui.hpp"
+#include "browser/compound_ui.hpp"
 #include "browser/heatmap_ui.hpp"
 #include "browser/plot_ui.hpp"
 #include "browser/range_ui.hpp"
@@ -70,6 +71,14 @@ void draw_dataset_view(app::App &app, doc::FileSession &session) {
         text_muted("（通过" + viewer::link_kind_label(desc.incoming_link_kind) + "访问）");
     }
     ImGui::Separator();
+
+    // H04-4: Compound has its own viewer and never enters ordinary numeric
+    // paging / curve / heatmap paths.
+    if (info.type.type_class == core::TypeClass::Compound) {
+        draw_compound_dataset_view(app, session);
+        ImGui::PopID();
+        return;
+    }
 
     const std::vector<std::pair<std::string, std::string>> extra_rows = {
         {"对象路径", desc.path},

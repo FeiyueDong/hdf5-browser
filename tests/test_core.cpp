@@ -6,12 +6,14 @@
 #include "document/session.hpp"
 #include "platform/path.hpp"
 #include "platform/settings_file.hpp"
+#include "viewer/compound_view.hpp"
 #include "viewer/content.hpp"
 #include "viewer/format.hpp"
 #include "viewer/plot_view.hpp"
 #include "viewer/range_view.hpp"
 #include "viewer/text.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -2566,6 +2568,1483 @@ void test_enums_file() {
                 }
             }
         }
+    }
+}
+
+core::TypeInfo make_compound_type(size_t size,
+                                  std::vector<std::pair<std::string, core::TypeInfo>> members) {
+    core::TypeInfo type;
+    type.type_class = core::TypeClass::Compound;
+    type.size = size;
+    type.size_known = true;
+    size_t offset = 0;
+    for (auto &item : members) {
+        core::TypeMember member;
+        member.name = std::move(item.first);
+        member.offset = offset;
+        member.type = std::make_shared<core::TypeInfo>(std::move(item.second));
+        offset += member.type->size_known ? member.type->size : 0;
+        type.members.push_back(std::move(member));
+    }
+    return type;
+}
+
+void test_compound_model() {
+    using namespace h5b::core;
+    using namespace h5b::viewer;
+
+    TypeInfo nested = make_compound_type(8, {{"x", make_float_type(4)},
+                                             {"y", make_float_type(4)}});
+    TypeInfo array;
+    array.type_class = TypeClass::Array;
+    array.size = 12;
+    array.size_known = true;
+    array.super = std::make_shared<TypeInfo>(make_float_type(4));
+    array.array_dims = {3};
+    TypeInfo vlen;
+    vlen.type_class = TypeClass::Vlen;
+    vlen.variable_length = true;
+    vlen.size = 16;
+    vlen.size_known = true;
+    vlen.super = std::make_shared<TypeInfo>(make_int_type(4, true));
+    TypeInfo ref;
+    ref.type_class = TypeClass::Reference;
+    ref.size = 8;
+    ref.size_known = true;
+    TypeInfo opaque;
+    opaque.type_class = TypeClass::Opaque;
+    opaque.size = 4;
+    opaque.size_known = true;
+    opaque.opaque_tag_known = true;
+    opaque.opaque_tag = "raw4";
+    TypeInfo bitfield;
+    bitfield.type_class = TypeClass::Bitfield;
+    bitfield.size = 1;
+    bitfield.size_known = true;
+    bitfield.precision = 8;
+    TypeInfo vstr = make_string_type(8, true);
+    TypeInfo odd_int = make_int_type(2, true);
+    odd_int.precision = 12;
+    TypeInfo odd_enum = make_enum_type(odd_int, {{"Five", int_bytes(5, 2, false)}});
+    const TypeInfo enum_i32 =
+        make_enum_type(make_int_type(4, true),
+                       {{"Normal", int_bytes(0, 4, false)},
+                        {"Critical", int_bytes(2, 4, false)},
+                        {"Neg", int_bytes(static_cast<uint64_t>(-7), 4, false)}});
+    const TypeInfo enum_u64 =
+        make_enum_type(make_int_type(8, false),
+                       {{"Big", int_bytes(UINT64_MAX, 8, false)}});
+    const TypeInfo str_fixed =
+        make_string_type(12, false, StringCset::Utf8, StringPad::NullPad);
+
+    TypeInfo compound = make_compound_type(
+        128, {{"i32", make_int_type(4, true)},
+              {"u64", make_int_type(8, false)},
+              {"f32", make_float_type(4)},
+              {"f64", make_float_type(8)},
+              {"state", enum_i32},
+              {"big", enum_u64},
+              {"label", str_fixed},
+              {"position", nested},
+              {"accel", array},
+              {"payload", vlen},
+              {"reference", ref},
+              {"opaque", opaque},
+              {"bits", bitfield},
+              {"vstr", vstr},
+              {"odd_int", odd_int},
+              {"odd_enum", odd_enum}});
+
+    // Compound itself is never a regular single-value kind.
+    CHECK(!supported_value_kind(compound).has_value());
+    CHECK(!supported_value_kind(nested).has_value());
+
+    CHECK(analyze_compound_member(*compound.members[0].type).readable);
+    {
+        const auto s = analyze_compound_member(*compound.members[0].type);
+        CHECK(s.kind == ValueKind::Int64);
+        CHECK_U64(s.memory_size, 4);
+        CHECK_U64(s.result_size, 8);
+        CHECK(!s.special_decode);
+    }
+    {
+        const auto s = analyze_compound_member(*compound.members[1].type);
+        CHECK(s.readable && s.kind == ValueKind::UInt64 && s.memory_size == 8 &&
+              s.result_size == 8);
+    }
+    {
+        const auto s = analyze_compound_member(*compound.members[2].type);
+        CHECK(s.readable && s.kind == ValueKind::Float32 && s.memory_size == 4 &&
+              s.result_size == 4);
+    }
+    {
+        const auto s = analyze_compound_member(*compound.members[4].type);
+        CHECK(s.readable && s.kind == ValueKind::Int64 && s.special_decode &&
+              s.memory_size == 4 && s.result_size == 8);
+    }
+    {
+        const auto s = analyze_compound_member(*compound.members[5].type);
+        CHECK(s.readable && s.kind == ValueKind::UInt64 && s.special_decode &&
+              s.memory_size == 8 && s.result_size == 8);
+    }
+    {
+        const auto s = analyze_compound_member(*compound.members[6].type);
+        CHECK(s.readable && s.kind == ValueKind::String && s.special_decode &&
+              s.memory_size == 12 && s.result_size == 12);
+    }
+    auto reason_for = [&](size_t index) {
+        return analyze_compound_member(*compound.members[index].type).reason;
+    };
+    CHECK(reason_for(7).find("嵌套 Compound") != std::string::npos);
+    CHECK(reason_for(8).find("H5T_ARRAY") != std::string::npos);
+    CHECK(reason_for(9).find("Vlen") != std::string::npos);
+    CHECK(reason_for(10).find("HDF5 Reference") != std::string::npos);
+    CHECK(reason_for(11).find("Opaque") != std::string::npos);
+    CHECK(reason_for(12).find("Bitfield") != std::string::npos);
+    CHECK(reason_for(13).find("可变长度字符串") != std::string::npos);
+    CHECK(reason_for(14).find("非标准整数") != std::string::npos);
+    CHECK(reason_for(15).find("非标准基础类型") != std::string::npos);
+
+    const auto defaults = compound_default_fields(compound);
+    CHECK_U64(defaults.size(), 7);
+    CHECK_TEXT(defaults[0], "i32");
+    CHECK_TEXT(defaults[6], "label");
+    CHECK(compound_field_is_supported(compound, "state"));
+    CHECK(!compound_field_is_supported(compound, "position"));
+    CHECK(!compound_field_is_supported(compound, "unknown"));
+
+    // Checked layout arithmetic covers record size, temporary buffer, result
+    // buffers and total, including overflow paths.
+    {
+        CompoundMemoryLayout layout;
+        CHECK(compute_compound_memory_layout({4, 8, 4}, {8, 8, 8}, 10, layout));
+        CHECK_U64(layout.record_size, 16);
+        CHECK_U64(layout.temporary_bytes, 160);
+        CHECK_U64(layout.final_bytes, 240);
+        CHECK_U64(layout.total_bytes, 400);
+        CompoundMemoryLayout bad;
+        CHECK(!compute_compound_memory_layout(
+            {std::numeric_limits<size_t>::max(), 1}, {8, 8}, 1, bad));
+        CHECK(!compute_compound_memory_layout({8}, {8}, UINT64_MAX, bad));
+        CHECK(!compute_compound_memory_layout(
+            {std::numeric_limits<size_t>::max() / 2},
+            {std::numeric_limits<size_t>::max() / 2}, 2, bad));
+    }
+
+    // View state operations.
+    CompoundViewState state = default_compound_view_state(compound);
+    CHECK_U64(state.fields.size(), 7);
+    CHECK_U64(state.page_size, default_settings().display.page_1d_default_elements);
+    {
+        CompoundViewState next = state;
+        std::string error;
+        CHECK(set_compound_field_selected(compound, next, "i32", false, error));
+        CHECK_U64(next.fields.size(), 6);
+        CHECK(std::find(next.fields.begin(), next.fields.end(), "i32") == next.fields.end());
+        CHECK(set_compound_field_selected(compound, next, "i32", true, error));
+        CHECK_TEXT(next.fields.back(), "i32");
+        CHECK(!set_compound_field_selected(compound, next, "position", true, error));
+        CHECK(error.find("嵌套 Compound") != std::string::npos);
+        CHECK(!set_compound_field_selected(compound, next, "missing", true, error));
+        std::string validation;
+        CHECK(validate_compound_fields(compound, next.fields, validation));
+        CHECK(!validate_compound_fields(compound, {"i32", "i32"}, validation));
+        CHECK(validation.find("重复") != std::string::npos);
+        CHECK(!validate_compound_fields(compound, {"i32", "payload"}, validation));
+        CHECK(validation.find("Vlen") != std::string::npos);
+        CHECK(!validate_compound_fields(compound, {"nope"}, validation));
+        CHECK(validation.find("未知") != std::string::npos);
+        compound_clear_fields(next);
+        CHECK(next.fields.empty());
+        compound_select_all(compound, next);
+        CHECK_U64(next.fields.size(), 7);
+        CHECK_TEXT(next.fields[0], "i32");
+        compound_reset_fields(compound, next);
+        CHECK_U64(next.fields.size(), 7);
+        CHECK(move_compound_field(next, 1, -1));
+        CHECK_TEXT(next.fields[0], "u64");
+        CHECK_TEXT(next.fields[1], "i32");
+        CHECK(!move_compound_field(next, 0, -1));
+        CHECK(move_compound_field(next, 0, 1));
+        CHECK_TEXT(next.fields[0], "i32");
+    }
+
+    // Cache key canonicalization and type signature.
+    CHECK_TEXT(canonical_compound_fields({"i32", "f64"}), canonical_compound_fields({"f64", "i32"}));
+    CHECK(canonical_compound_fields({"i32"}) != canonical_compound_fields({"i32", "f64"}));
+    {
+        const std::string sig = compound_type_signature(compound);
+        CHECK(compound_type_signature(compound) == sig);
+        TypeInfo changed = compound;
+        changed.members[0].offset = 4;
+        CHECK(compound_type_signature(changed) != sig);
+        TypeInfo enum_changed = compound;
+        TypeInfo changed_enum = *compound.members[4].type;
+        changed_enum.enum_members[0].raw_value[0] = 9;
+        enum_changed.members[4].type =
+            std::make_shared<TypeInfo>(std::move(changed_enum));
+        CHECK(compound_type_signature(enum_changed) != sig);
+    }
+
+    // Planning: scalar/rank1/rank2, budgets, empty selection, attributes.
+    {
+        DatasetInfo rank1 = make_dataset_info(compound, make_simple_space({5000}));
+        CompoundViewState st = default_compound_view_state(compound);
+        const auto plan = plan_compound_dataset(rank1, st);
+        CHECK(plan.state == ReadState::Success);
+        CHECK(plan.record_view_supported && plan.read_allowed && !plan.empty_selection);
+        CHECK_U64(plan.total_records, 5000);
+        CHECK_U64(plan.start, 0);
+        CHECK_U64(plan.count, 1000);
+        // i32(4->8) + u64(8->8) + f32(4->4) + f64(8->8) + enum(4->8)*2 + str(12->12)
+        CHECK_U64(plan.record_size, 4 + 8 + 4 + 8 + 4 + 8 + 12);
+        CHECK_U64(plan.temporary_bytes, 1000 * plan.record_size);
+        CHECK_U64(plan.final_bytes, 1000 * (8 + 8 + 4 + 8 + 8 + 8 + 12));
+
+        CompoundViewState empty = st;
+        compound_clear_fields(empty);
+        const auto empty_plan = plan_compound_dataset(rank1, empty);
+        CHECK(empty_plan.state == ReadState::Success);
+        CHECK(empty_plan.empty_selection && !empty_plan.read_allowed);
+        CHECK(empty_plan.fields.empty());
+        CHECK(empty_plan.note.find("未选择") != std::string::npos);
+
+        CompoundViewState bad_range = st;
+        bad_range.record_start = 9000;
+        CHECK(plan_compound_dataset(rank1, bad_range).state == ReadState::InvalidRange);
+        bad_range.record_start = 0;
+        bad_range.page_size = 0;
+        CHECK(plan_compound_dataset(rank1, bad_range).state == ReadState::InvalidRange);
+
+        AppSettings small = default_settings();
+        small.resource.max_read_elements = 100;
+        CHECK(plan_compound_dataset(rank1, st, small).state == ReadState::OverBudget);
+        small.resource.max_read_elements = 0;
+        small.resource.max_read_bytes = plan.total_bytes - 1;
+        const auto byte_over = plan_compound_dataset(rank1, st, small);
+        CHECK(byte_over.state == ReadState::OverBudget);
+        CHECK(byte_over.note.find("临时记录缓冲") != std::string::npos);
+        small.resource.max_read_bytes = plan.total_bytes;
+        CHECK(plan_compound_dataset(rank1, st, small).state == ReadState::Success);
+        small.resource.max_read_bytes = plan.temporary_bytes + 1;
+        CHECK(plan_compound_dataset(rank1, st, small).state == ReadState::OverBudget);
+
+        DatasetInfo scalar = make_dataset_info(compound, make_scalar_space());
+        const auto scalar_plan = plan_compound_dataset(scalar, st);
+        CHECK(scalar_plan.state == ReadState::Success);
+        CHECK(scalar_plan.read_allowed && scalar_plan.count == 1 &&
+              scalar_plan.total_records == 1);
+
+        DatasetInfo rank2 = make_dataset_info(compound, make_simple_space({2, 3}));
+        const auto rank2_plan = plan_compound_dataset(rank2, st);
+        CHECK(rank2_plan.state == ReadState::Unsupported);
+        CHECK(rank2_plan.metadata_only && !rank2_plan.record_view_supported);
+        CHECK(rank2_plan.note.find("Rank 2+") != std::string::npos);
+    }
+    {
+        AttributeInfo attr;
+        attr.name = "compound_attr";
+        attr.type = compound;
+        attr.space = make_simple_space({3});
+        const CompoundViewState st = default_compound_view_state(compound);
+        AppSettings cfg = default_settings();
+        cfg.resource.attr_preview_elements = 2;
+        cfg.resource.attr_explicit_elements = 4;
+        const auto preview = plan_compound_attribute(attr, st, false, cfg);
+        CHECK(preview.state == ReadState::NeedsExplicit);
+        CHECK(!preview.read_allowed);
+        const auto explicit_ok = plan_compound_attribute(attr, st, true, cfg);
+        CHECK(explicit_ok.state == ReadState::Success && explicit_ok.read_allowed);
+        cfg.resource.attr_explicit_elements = 2;
+        CHECK(plan_compound_attribute(attr, st, true, cfg).state == ReadState::OverBudget);
+        cfg.resource.attr_explicit_elements = 4;
+        cfg.resource.attr_explicit_bytes = explicit_ok.total_bytes - 1;
+        CHECK(plan_compound_attribute(attr, st, true, cfg).state == ReadState::OverBudget);
+
+        AttributeInfo scalar_attr = attr;
+        scalar_attr.space = make_scalar_space();
+        CHECK(plan_compound_attribute(scalar_attr, st, true, default_settings()).state ==
+              ReadState::Success);
+        AttributeInfo rank2_attr = attr;
+        rank2_attr.space = make_simple_space({2, 2});
+        const auto rank2_plan =
+            plan_compound_attribute(rank2_attr, st, true, default_settings());
+        CHECK(rank2_plan.state == ReadState::Unsupported && rank2_plan.metadata_only);
+    }
+
+    // Formatting, TSV escaping and preview reuse.
+    {
+        DataBuffer i64;
+        i64.kind = ValueKind::Int64;
+        i64.i64 = {-123, 7};
+        CHECK_TEXT(compound_cell_display(make_int_type(4, true), i64, 0), "-123");
+        CHECK_TEXT(compound_cell_tsv(make_int_type(4, true), i64, 0), "-123");
+        CHECK_TEXT(compound_cell_display(enum_i32, i64, 1), "未定义 (7)");
+        DataBuffer enum_buf;
+        enum_buf.kind = ValueKind::Int64;
+        enum_buf.i64 = {2, -7, 7};
+        CHECK_TEXT(compound_cell_display(enum_i32, enum_buf, 0), "Critical (2)");
+        CHECK_TEXT(compound_cell_display(enum_i32, enum_buf, 1), "Neg (-7)");
+        CHECK_TEXT(compound_cell_display(enum_i32, enum_buf, 2), "未定义 (7)");
+        DataBuffer big_buf;
+        big_buf.kind = ValueKind::UInt64;
+        big_buf.u64 = {UINT64_MAX, 18446744073709551613ULL};
+        CHECK_TEXT(compound_cell_display(enum_u64, big_buf, 0), "Big (18446744073709551615)");
+        CHECK_TEXT(compound_cell_display(enum_u64, big_buf, 1), "未定义 (18446744073709551613)");
+
+        CHECK_TEXT(escape_tsv_cell("plain"), "plain");
+        CHECK_TEXT(escape_tsv_cell(""), "");
+        const std::string tricky = std::string("a\tb\n\"q\"\\z\0end", 13);
+        const std::string escaped = escape_tsv_cell(tricky);
+        CHECK_TEXT(escaped, "\"a\\tb\\n\\\"q\\\"\\\\z\\0end\"");
+        CHECK(escaped.find('\t') == std::string::npos);
+        CHECK(escaped.find('\n') == std::string::npos);
+
+        DataBuffer strings;
+        strings.kind = ValueKind::String;
+        TypeInfo tricky_str =
+            make_string_type(32, false, StringCset::Utf8, StringPad::NullPad);
+        strings.strings = {"x\ty", "plain"};
+        CHECK_TEXT(compound_cell_value(tricky_str, strings, 0), "x\ty");
+        CHECK_TEXT(compound_cell_tsv(tricky_str, strings, 0), "\"x\\ty\"");
+        CHECK_TEXT(compound_cell_display(tricky_str, strings, 0), "x\\ty");
+
+        CompoundRead read;
+        read.state = ReadState::Success;
+        read.total_records = 2;
+        read.start = 0;
+        read.count = 2;
+        CompoundFieldBuffer f0;
+        f0.name = "i32";
+        f0.type = make_int_type(4, true);
+        f0.data.kind = ValueKind::Int64;
+        f0.data.i64 = {1, -2};
+        CompoundFieldBuffer f1;
+        f1.name = "label";
+        f1.type = tricky_str;
+        f1.data.kind = ValueKind::String;
+        f1.data.strings = {"x\ty", "plain"};
+        CompoundFieldBuffer f2;
+        f2.name = "state";
+        f2.type = enum_i32;
+        f2.data.kind = ValueKind::Int64;
+        f2.data.i64 = {2, 7};
+        read.fields = {f0, f1, f2};
+        const std::string tsv = compound_rows_tsv(read, {"state", "label", "i32"}, 10);
+        CHECK_TEXT(tsv, "Index\tstate\tlabel\ti32\n"
+                        "10\tCritical (2)\t\"x\\ty\"\t1\n"
+                        "11\t未定义 (7)\tplain\t-2\n");
+        const auto preview = make_compound_preview(compound, make_scalar_space(), read);
+        CHECK(preview.kind == PreviewKind::Compound);
+        CHECK(preview.text.find("state=Critical (2)") != std::string::npos);
+        CHECK(preview.has_value_for_copy);
+    }
+
+    // Compound never enters ordinary numeric range / curve / heatmap paths.
+    {
+        DatasetInfo rank1 = make_dataset_info(compound, make_simple_space({20}));
+        DatasetInfo rank2 = make_dataset_info(compound, make_simple_space({4, 5}));
+        CHECK(!supports_range_view(rank1));
+        CHECK(!supports_plot_view(rank1));
+        CHECK(!supports_plot_view(rank2));
+        CHECK(!supports_heatmap_view(rank2));
+        CHECK(plan_plot_data(rank1, default_plot_state(rank1)).state == ReadState::Unsupported);
+        CHECK(plan_plot_data(rank1, default_plot_state(rank1)).message.find("Compound") !=
+              std::string::npos);
+        CHECK(plan_heatmap_data(rank2, RangeViewState{}).state == ReadState::Unsupported);
+        CHECK(plan_heatmap_data(rank2, RangeViewState{}).message.find("Compound") !=
+              std::string::npos);
+        CHECK(plan_dataset_content(rank1).pre_state == ReadState::Unsupported);
+        CHECK(plan_dataset_preview(rank1).pre_state == ReadState::Unsupported);
+        CHECK(plan_attribute_content(AttributeInfo{"a", compound, make_scalar_space()}, true)
+                  .pre_state == ReadState::Unsupported);
+    }
+}
+
+const core::CompoundFieldBuffer *find_compound_field(const core::CompoundRead &read,
+                                                     const std::string &name) {
+    for (const auto &field : read.fields) {
+        if (field.name == name) return &field;
+    }
+    return nullptr;
+}
+
+void test_compounds_file() {
+    using namespace h5b::core;
+    using namespace h5b::viewer;
+    File file = open_sample("compounds.h5");
+
+    auto read_c = [&](const std::string &path, const CompoundSelection &sel,
+                      const ReadLimits &limits = ReadLimits{}) -> CompoundRead {
+        auto result = file.read_compound(path, sel, limits);
+        CHECK_MSG(result.ok(), "read_compound " + path + ": " + result.error());
+        if (!result.ok()) return {};
+        return result.take();
+    };
+    auto read_attr_c = [&](const std::string &path, const std::string &name,
+                           const CompoundSelection &sel,
+                           const ReadLimits &limits = ReadLimits{}) -> CompoundRead {
+        auto result = file.read_compound_attribute(path, name, sel, limits);
+        CHECK_MSG(result.ok(), "read_compound_attribute " + path + "::" + name + ": " +
+                                   result.error());
+        if (!result.ok()) return {};
+        return result.take();
+    };
+    auto describe_dataset = [&](const std::string &path) -> DatasetInfo {
+        auto desc = file.describe(path);
+        CHECK_MSG(desc.ok(), path + ": " + desc.error());
+        if (!desc.ok() || !desc.value().dataset) return {};
+        return *desc.value().dataset;
+    };
+    auto find_attr = [](const AttributeList &list, const std::string &name)
+        -> const AttributeInfo * {
+        for (const auto &attr : list.attributes) {
+            if (attr.name == name) return &attr;
+        }
+        return nullptr;
+    };
+
+    // Complete structure of supported/unsupported members is preserved.
+    {
+        const auto info = describe_dataset("/rank1_mixed");
+        CHECK(info.type.type_class == TypeClass::Compound);
+        CHECK_U64(info.type.members.size(), 6);
+        CHECK_TEXT(info.type.members[0].name, "id");
+        CHECK(info.type.members[1].type->type_class == TypeClass::Enum);
+        CHECK_U64(info.type.members[1].type->enum_members.size(), 4);
+        CHECK(info.type.members[3].type->type_class == TypeClass::String);
+        CHECK(info.type.members[3].type->str_pad == StringPad::NullTerm);
+        CHECK(info.type.members[3].type->cset == StringCset::Ascii);
+        CHECK(info.type.members[4].type->str_pad == StringPad::NullPad);
+        CHECK(info.type.members[4].type->cset == StringCset::Utf8);
+        CHECK(info.type.members[5].type->str_pad == StringPad::SpacePad);
+    }
+    {
+        const auto info = describe_dataset("/unsupported_mixed");
+        CHECK_U64(info.type.members.size(), 9);
+        const auto &pos = info.type.members[3];
+        CHECK(pos.type->type_class == TypeClass::Compound);
+        CHECK_U64(pos.type->members.size(), 2);
+        const auto &arr = info.type.members[4];
+        CHECK(arr.type->type_class == TypeClass::Array);
+        CHECK(arr.type->array_dims.size() == 1 && arr.type->array_dims[0] == 3);
+        CHECK(info.type.members[5].type->type_class == TypeClass::Opaque);
+        CHECK_TEXT(info.type.members[5].type->opaque_tag, "raw4");
+        CHECK(info.type.members[6].type->type_class == TypeClass::Bitfield);
+        CHECK(info.type.members[7].type->precision == 12);
+        CHECK(info.type.members[8].type->type_class == TypeClass::Enum);
+        CHECK(info.type.members[8].type->super &&
+              info.type.members[8].type->super->precision == 12);
+    }
+    {
+        const auto info = describe_dataset("/unsupported_vlen_ref");
+        CHECK_U64(info.type.members.size(), 6);
+        CHECK(info.type.members[3].type->type_class == TypeClass::Vlen);
+        CHECK(info.type.members[4].type->type_class == TypeClass::String &&
+              info.type.members[4].type->variable_length);
+        CHECK(info.type.members[5].type->type_class == TypeClass::Reference);
+    }
+
+    // Scalar datasets.
+    {
+        const auto r =
+            read_c("/scalar_single_int", {0, 0, {"only_int"}});
+        CHECK(r.state == ReadState::Success && r.scalar_space);
+        CHECK_U64(r.total_records, 1);
+        CHECK_U64(r.count, 1);
+        CHECK_U64(r.fields.size(), 1);
+        const auto *f = find_compound_field(r, "only_int");
+        CHECK(f && f->data.kind == ValueKind::Int64 && f->data.i64.size() == 1);
+        if (f && !f->data.i64.empty()) CHECK_I64(f->data.i64[0], -12345);
+    }
+    {
+        const auto r = read_c("/scalar_single_float", {0, 1, {"only_float"}});
+        CHECK(r.state == ReadState::Success);
+        const auto *f = find_compound_field(r, "only_float");
+        CHECK(f && f->data.kind == ValueKind::Float64);
+        if (f && !f->data.f64.empty()) CHECK_DOUBLE(f->data.f64[0], -0.5);
+        CHECK(read_c("/scalar_basic", {1, 0, {"id"}}).state == ReadState::Error);
+        CHECK(read_c("/scalar_basic", {0, 2, {"id"}}).state == ReadState::Error);
+        CHECK(read_c("/scalar_basic", {}, {}).state == ReadState::Success);
+        CHECK(read_c("/scalar_basic", {}, {}).fields.empty());
+    }
+    {
+        const auto r = read_c("/scalar_basic", {0, 1, {"value", "id"}});
+        CHECK(r.state == ReadState::Success);
+        CHECK_U64(r.fields.size(), 2);
+        const auto *id = find_compound_field(r, "id");
+        const auto *val = find_compound_field(r, "value");
+        CHECK(id && val);
+        if (id && !id->data.i64.empty()) CHECK_I64(id->data.i64[0], 7);
+        if (val && !val->data.f32.empty()) CHECK_DOUBLE(val->data.f32[0], 2.5);
+        CHECK_TEXT(compound_cell_display(val->type, val->data, 0), "2.5");
+    }
+
+    // Rank 1 basic numeric widths/special values.
+    {
+        const auto r = read_c("/rank1_basic",
+                              {0, 4, {"i8", "u8", "i16", "u16", "i32", "u32",
+                                      "i64", "u64", "f32", "f64"}});
+        CHECK(r.state == ReadState::Success);
+        CHECK_U64(r.count, 4);
+        CHECK(r.start == 0);
+        const auto *i8 = find_compound_field(r, "i8");
+        const auto *u64 = find_compound_field(r, "u64");
+        const auto *f32 = find_compound_field(r, "f32");
+        const auto *f64 = find_compound_field(r, "f64");
+        CHECK(i8 && u64 && f32 && f64);
+        if (i8) {
+            CHECK_I64(i8->data.i64[0], -128);
+            CHECK_I64(i8->data.i64[1], -1);
+            CHECK_I64(i8->data.i64[2], 127);
+        }
+        if (u64) {
+            CHECK(u64->data.kind == ValueKind::UInt64);
+            CHECK_U64(u64->data.u64[0], UINT64_MAX);
+            CHECK_U64(u64->data.u64[1], 9007199254740993ULL);
+            CHECK_U64(u64->data.u64[2], 9223372036854775813ULL);
+        }
+        if (f32) {
+            CHECK(std::isnan(f32->data.f32[2]));
+            CHECK_DOUBLE(f32->data.f32[3], 6.25);
+        }
+        if (f64) {
+            CHECK(std::isinf(f64->data.f64[1]) && f64->data.f64[1] > 0);
+            CHECK(std::isnan(f64->data.f64[2]));
+            CHECK_DOUBLE(f64->data.f64[3], -123.456789012345);
+        }
+        const auto *i64 = find_compound_field(r, "i64");
+        CHECK(i64 && i64->data.i64[0] == std::numeric_limits<int64_t>::min());
+        CHECK(i64 && i64->data.i64[2] == std::numeric_limits<int64_t>::max());
+
+        // Start/count range and bounds.
+        const auto page = read_c("/rank1_basic", {2, 1, {"u64", "i8"}});
+        CHECK(page.state == ReadState::Success);
+        CHECK_U64(page.start, 2);
+        CHECK_U64(page.count, 1);
+        const auto *pu = find_compound_field(page, "u64");
+        CHECK(pu && pu->data.u64.size() == 1 && pu->data.u64[0] == 9223372036854775813ULL);
+        CHECK(read_c("/rank1_basic", {3, 2, {"i8"}}).state == ReadState::Error);
+        CHECK(read_c("/rank1_basic", {4, 1, {"i8"}}).state == ReadState::Error);
+        CHECK(read_c("/rank1_basic", {0, 0, {"i8"}}).state == ReadState::Empty);
+        CHECK(read_c("/rank1_basic", {0, 4, {"i8"}}, ReadLimits{2, 0, 0, true, false}).state ==
+              ReadState::OverBudget);
+        CHECK(read_c("/rank1_basic", {0, 1, {"i8"}}, ReadLimits{1, 0, 0, true, false}).state ==
+              ReadState::Success);
+    }
+
+    // Mixed numeric + Enum + fixed strings.
+    {
+        const auto r = read_c("/rank1_mixed",
+                              {0, 4, {"id", "status", "big", "label_ascii",
+                                      "label_utf8", "pad_text"}});
+        CHECK(r.state == ReadState::Success);
+        CHECK_U64(r.count, 4);
+        const auto *status = find_compound_field(r, "status");
+        const auto *big = find_compound_field(r, "big");
+        const auto *ascii = find_compound_field(r, "label_ascii");
+        const auto *utf8 = find_compound_field(r, "label_utf8");
+        const auto *pad = find_compound_field(r, "pad_text");
+        CHECK(status && big && ascii && utf8 && pad);
+        if (status) {
+            CHECK(status->type.type_class == TypeClass::Enum);
+            CHECK_U64(status->type.enum_members.size(), 4);
+            CHECK_TEXT(compound_cell_value(status->type, status->data, 0), "Normal (0)");
+            CHECK_TEXT(compound_cell_value(status->type, status->data, 1), "未定义 (7)");
+            CHECK_TEXT(compound_cell_value(status->type, status->data, 2), "Neg (-7)");
+            CHECK_TEXT(compound_cell_value(status->type, status->data, 3), "Critical (2)");
+        }
+        if (big) {
+            CHECK_TEXT(compound_cell_value(big->type, big->data, 0),
+                       "Above53 (9007199254740993)");
+            CHECK_TEXT(compound_cell_value(big->type, big->data, 1),
+                       "Max (18446744073709551615)");
+            CHECK_TEXT(compound_cell_value(big->type, big->data, 2),
+                       "未定义 (18446744073709551613)");
+            CHECK_U64(big->data.u64[2], 18446744073709551613ULL);
+        }
+        if (ascii) {
+            const DecodedString d0 = decode_string(ascii->data.strings[0], ascii->type);
+            CHECK_TEXT(d0.logical, "alpha");
+            const DecodedString d2 = decode_string(ascii->data.strings[2], ascii->type);
+            CHECK_TEXT(d2.logical, "");
+            const DecodedString d3 = decode_string(ascii->data.strings[3], ascii->type);
+            CHECK_TEXT(d3.logical, "abcdefg");
+            CHECK(ascii->type.str_pad == StringPad::NullTerm);
+            CHECK(ascii->type.cset == StringCset::Ascii);
+        }
+        if (utf8) {
+            const DecodedString d0 = decode_string(utf8->data.strings[0], utf8->type);
+            CHECK_TEXT(d0.logical, "中文 UTF-8");
+            const DecodedString d1 = decode_string(utf8->data.strings[1], utf8->type);
+            CHECK_TEXT(d1.logical, "a\tb\n\"q\"\\z 中");
+            const DecodedString d2 = decode_string(utf8->data.strings[2], utf8->type);
+            CHECK_TEXT(d2.logical, "line1\nline2");
+            CHECK_TEXT(compound_cell_tsv(utf8->type, utf8->data, 1),
+                       "\"a\\tb\\n\\\"q\\\"\\\\z 中\"");
+            CHECK(utf8->type.cset == StringCset::Utf8 &&
+                  utf8->type.str_pad == StringPad::NullPad);
+        }
+        if (pad) {
+            const DecodedString d0 = decode_string(pad->data.strings[0], pad->type);
+            CHECK_TEXT(d0.logical, "pad");
+            CHECK(d0.padded_trimmed);
+            const DecodedString d2 = decode_string(pad->data.strings[2], pad->type);
+            CHECK_TEXT(d2.logical, "x y");
+            const DecodedString d3 = decode_string(pad->data.strings[3], pad->type);
+            CHECK_TEXT(d3.logical, "");
+            CHECK(pad->type.str_pad == StringPad::SpacePad);
+        }
+        const std::string tsv = compound_rows_tsv(r, {"id", "label_utf8", "status"}, 0);
+        CHECK(tsv.find("1\t中文 UTF-8\tNormal (0)\n") != std::string::npos);
+        CHECK(tsv.find("2\t\"a\\tb\\n\\\"q\\\"\\\\z 中\"\t未定义 (7)\n") !=
+              std::string::npos);
+    }
+
+    // Non-contiguous/padded layout and definition order != offset order.
+    {
+        const auto info = describe_dataset("/rank1_layout");
+        CHECK_U64(info.type.members.size(), 5);
+        CHECK_TEXT(info.type.members[0].name, "late");
+        CHECK_U64(info.type.members[0].offset, 32);
+        CHECK_TEXT(info.type.members[1].name, "early");
+        CHECK_U64(info.type.members[1].offset, 0);
+        CHECK_TEXT(info.type.members[4].name, "label");
+        CHECK_U64(info.type.members[4].offset, 4);
+        const auto defaults = compound_default_fields(info.type);
+        CHECK_U64(defaults.size(), 5);
+        CHECK_TEXT(defaults[0], "late");
+        CHECK_TEXT(defaults[4], "label");
+
+        const auto r = read_c("/rank1_layout",
+                              {0, 3, {"late", "early", "mid", "flag", "label"}});
+        CHECK(r.state == ReadState::Success);
+        const auto *late = find_compound_field(r, "late");
+        const auto *early = find_compound_field(r, "early");
+        const auto *mid = find_compound_field(r, "mid");
+        const auto *flag = find_compound_field(r, "flag");
+        const auto *label = find_compound_field(r, "label");
+        CHECK(late && early && mid && flag && label);
+        if (late) {
+            CHECK_I64(late->data.i64[0], -2);
+            CHECK_I64(late->data.i64[1], 300);
+            CHECK_I64(late->data.i64[2], -4);
+        }
+        if (early) {
+            CHECK_I64(early->data.i64[0], 100);
+            CHECK_I64(early->data.i64[1], -200);
+            CHECK_I64(early->data.i64[2], 300);
+        }
+        if (mid) {
+            CHECK_DOUBLE(mid->data.f64[0], 1.5);
+            CHECK_DOUBLE(mid->data.f64[1], -3.25);
+        }
+        if (flag) {
+            CHECK_U64(flag->data.u64[0], 1);
+            CHECK_U64(flag->data.u64[2], 255);
+        }
+        if (label) {
+            CHECK_TEXT(decode_string(label->data.strings[0], label->type).logical, "abc");
+            CHECK_TEXT(decode_string(label->data.strings[1], label->type).logical, "xy");
+            CHECK_TEXT(decode_string(label->data.strings[2], label->type).logical, "z");
+        }
+        // Selection order differs from file definition/offset order.
+        const auto subset = read_c("/rank1_layout", {0, 1, {"label", "early"}});
+        CHECK(subset.state == ReadState::Success);
+        CHECK_U64(subset.fields.size(), 2);
+        CHECK_TEXT(subset.fields[0].name, "label");
+        CHECK_TEXT(subset.fields[1].name, "early");
+    }
+
+    // Big-endian numeric and Enum members.
+    {
+        const auto r = read_c("/rank1_endian",
+                              {0, 4, {"i32_be", "u64_be", "f32_be", "f64_be",
+                                      "status_i32_be", "status_u64_be"}});
+        CHECK(r.state == ReadState::Success);
+        const auto *i32 = find_compound_field(r, "i32_be");
+        const auto *u64 = find_compound_field(r, "u64_be");
+        const auto *f64 = find_compound_field(r, "f64_be");
+        const auto *esi = find_compound_field(r, "status_i32_be");
+        const auto *esu = find_compound_field(r, "status_u64_be");
+        CHECK(i32 && u64 && f64 && esi && esu);
+        if (i32) {
+            CHECK_I64(i32->data.i64[0], -123);
+            CHECK_I64(i32->data.i64[1], 2147483647LL);
+            CHECK_I64(i32->data.i64[2], -2147483648LL);
+        }
+        if (u64) {
+            CHECK_U64(u64->data.u64[0], 9007199254740993ULL);
+            CHECK_U64(u64->data.u64[1], UINT64_MAX);
+            CHECK_U64(u64->data.u64[3], 18446744073709551614ULL);
+        }
+        if (f64) {
+            CHECK_DOUBLE(f64->data.f64[0], 0.1);
+            CHECK(std::isinf(f64->data.f64[1]) && f64->data.f64[1] > 0);
+            CHECK(std::isinf(f64->data.f64[2]) && f64->data.f64[2] < 0);
+        }
+        if (esi) {
+            CHECK(esi->type.super && esi->type.super->order == ByteOrder::Big);
+            CHECK_TEXT(compound_cell_value(esi->type, esi->data, 0), "Critical (2)");
+            CHECK_TEXT(compound_cell_value(esi->type, esi->data, 1), "未定义 (7)");
+            CHECK_TEXT(compound_cell_value(esi->type, esi->data, 2), "Neg (-7)");
+            CHECK_TEXT(compound_cell_value(esi->type, esi->data, 3), "未定义 (-1)");
+            CHECK_I64(esi->data.i64[3], -1);
+        }
+        if (esu) {
+            CHECK(esu->type.super && esu->type.super->order == ByteOrder::Big);
+            CHECK_TEXT(compound_cell_value(esu->type, esu->data, 0),
+                       "Max (18446744073709551615)");
+            CHECK_TEXT(compound_cell_value(esu->type, esu->data, 1),
+                       "未定义 (18446744073709551613)");
+            CHECK_TEXT(compound_cell_value(esu->type, esu->data, 2),
+                       "Above53 (9007199254740993)");
+            CHECK_U64(esu->data.u64[1], 18446744073709551613ULL);
+        }
+        const auto subset = read_c("/rank1_endian", {0, 1, {"status_u64_be", "i32_be"}});
+        CHECK(subset.state == ReadState::Success);
+        CHECK_U64(subset.fields.size(), 2);
+        const auto *su = find_compound_field(subset, "status_u64_be");
+        CHECK(su && su->data.u64[0] == UINT64_MAX);
+    }
+
+    // Unsupported members are preserved but rejected with concrete reasons;
+    // supported siblings remain readable.
+    {
+        const auto info = describe_dataset("/unsupported_mixed");
+        const auto r = read_c("/unsupported_mixed", {0, 3, {"id", "label", "status"}});
+        CHECK(r.state == ReadState::Success);
+        CHECK_U64(r.fields.size(), 3);
+        const auto *id = find_compound_field(r, "id");
+        const auto *label = find_compound_field(r, "label");
+        const auto *status = find_compound_field(r, "status");
+        CHECK(id && label && status);
+        if (id) CHECK_I64(id->data.i64[2], 12);
+        if (label) CHECK_TEXT(decode_string(label->data.strings[1], label->type).logical, "row1");
+        if (status) CHECK_TEXT(compound_cell_value(status->type, status->data, 2), "Critical (2)");
+
+        const std::vector<std::pair<std::string, std::string>> rejected = {
+            {"position", "嵌套 Compound"}, {"accel", "H5T_ARRAY"},
+            {"opaque_payload", "Opaque"}, {"bits", "Bitfield"},
+            {"odd_int", "非标准整数"}, {"odd_enum", "非标准基础类型"}};
+        for (const auto &item : rejected) {
+            const auto bad = read_c("/unsupported_mixed", {0, 1, {"id", item.first}});
+            CHECK(bad.state == ReadState::Unsupported);
+            CHECK(bad.message.find(item.second) != std::string::npos);
+            CHECK(bad.fields.empty());
+        }
+        CHECK(compound_default_fields(info.type).size() == 3);
+    }
+    {
+        const auto info = describe_dataset("/unsupported_vlen_ref");
+        CHECK(compound_default_fields(info.type).size() == 3);
+        const auto r = read_c("/unsupported_vlen_ref", {0, 2, {"id", "label", "status"}});
+        CHECK(r.state == ReadState::Success);
+        const auto *id = find_compound_field(r, "id");
+        CHECK(id && id->data.i64[1] == 21);
+        const std::vector<std::pair<std::string, std::string>> rejected = {
+            {"vlens", "Vlen"},
+            {"vstring", "可变长度字符串"},
+            {"reference", "HDF5 Reference"}};
+        for (const auto &item : rejected) {
+            const auto bad = read_c("/unsupported_vlen_ref", {0, 1, {item.first}});
+            CHECK(bad.state == ReadState::Unsupported);
+            CHECK(bad.message.find(item.second) != std::string::npos);
+        }
+    }
+
+    // Selection parameter rules and valid empty selection.
+    {
+        const auto unknown = read_c("/rank1_mixed", {0, 1, {"missing"}});
+        CHECK(unknown.state == ReadState::Error);
+        CHECK(unknown.message.find("未知字段") != std::string::npos);
+        const auto duplicate = read_c("/rank1_mixed", {0, 1, {"id", "id"}});
+        CHECK(duplicate.state == ReadState::Error);
+        CHECK(duplicate.message.find("重复") != std::string::npos);
+        const auto empty = read_c("/rank1_mixed", {0, 0, {}});
+        CHECK(empty.state == ReadState::Success);
+        CHECK(empty.fields.empty());
+        CHECK_U64(empty.total_records, 4);
+        CHECK_U64(empty.count, 0);
+        const auto scalar_empty = read_c("/scalar_basic", {0, 0, {}});
+        CHECK(scalar_empty.state == ReadState::Success && scalar_empty.fields.empty());
+    }
+
+    // Budgets count both temporary record buffer and distributed result buffers.
+    {
+        const auto ok = read_c("/paged_records", {0, 10, {"id", "score", "status"}},
+                               ReadLimits{10, 400, 0, true, false});
+        CHECK(ok.state == ReadState::Success);
+        CHECK_U64(ok.fields.size(), 3);
+        CHECK(read_c("/paged_records", {0, 10, {"id", "score", "status"}},
+                     ReadLimits{9, 0, 0, true, false})
+                  .state == ReadState::OverBudget);
+        CHECK(read_c("/paged_records", {0, 10, {"id", "score", "status"}},
+                     ReadLimits{0, 399, 0, true, false})
+                  .state == ReadState::OverBudget);
+        CHECK(read_c("/paged_records", {0, 10, {"id", "score", "status"}},
+                     ReadLimits{0, 200, 0, true, false})
+                  .state == ReadState::OverBudget); // > temp(160) but < temp+final(400)
+        CHECK(read_c("/paged_records", {0, 10, {"id", "score", "status"}},
+                     ReadLimits{0, 0, 0, true, false})
+                  .state == ReadState::Success);
+        const auto page = read_c("/paged_records", {2000, 501, {"id", "score", "status"}});
+        CHECK(page.state == ReadState::Success);
+        CHECK_U64(page.count, 501);
+        const auto *pid = find_compound_field(page, "id");
+        const auto *pstatus = find_compound_field(page, "status");
+        CHECK(pid && pid->data.i64[1] == 2001);
+        CHECK(pstatus);
+        if (pstatus) {
+            CHECK_TEXT(compound_cell_value(pstatus->type, pstatus->data, 0), "Normal (0)");
+            CHECK_TEXT(compound_cell_value(pstatus->type, pstatus->data, 1), "Warning (1)");
+            CHECK_TEXT(compound_cell_value(pstatus->type, pstatus->data, 3), "未定义 (7)");
+        }
+        const auto all = read_c("/paged_records", {0, 2501, {"id", "score", "status"}},
+                                ReadLimits{0, 0, 0, true, false});
+        CHECK(all.state == ReadState::Success);
+        CHECK_U64(all.count, 2501);
+        const auto *last = find_compound_field(all, "id");
+        CHECK(last && last->data.i64[2500] == 2500);
+    }
+    {
+        // 64 members: record 256 bytes, distributed 512 bytes/record.
+        const auto info = describe_dataset("/many_members");
+        CHECK_U64(info.type.members.size(), 64);
+        const auto all_fields = compound_default_fields(info.type);
+        CHECK_U64(all_fields.size(), 64);
+        const auto full = read_c("/many_members", {0, 2, all_fields},
+                                 ReadLimits{2, 1536, 0, true, false});
+        CHECK(full.state == ReadState::Success);
+        CHECK_U64(full.fields.size(), 64);
+        const auto *m63 = find_compound_field(full, "m063");
+        CHECK(m63 && m63->data.i64[0] == 63 && m63->data.i64[1] == 1063);
+        CHECK(read_c("/many_members", {0, 2, all_fields},
+                     ReadLimits{2, 1535, 0, true, false})
+                  .state == ReadState::OverBudget);
+        const auto subset = read_c("/many_members", {0, 2, {"m063", "m000"}});
+        CHECK(subset.state == ReadState::Success);
+        const auto *m0 = find_compound_field(subset, "m000");
+        CHECK(m0 && m0->data.i64[1] == 1000);
+    }
+
+    // Attributes on root Group, ordinary Group, Dataset, Named Datatype, and
+    // Scalar / Rank 1 / Rank 2 shapes.
+    {
+        auto attrs = file.list_attributes("/");
+        CHECK(attrs.ok());
+        if (attrs.ok()) {
+            const auto *scalar = find_attr(attrs.value(), "attr_scalar_compound");
+            const auto *rank1 = find_attr(attrs.value(), "attr_rank1_compound");
+            const auto *rank2 = find_attr(attrs.value(), "attr_rank2_compound");
+            CHECK(scalar && rank1 && rank2);
+            if (scalar) {
+                const auto r = read_attr_c("/", scalar->name, {0, 0, {"id", "state", "label"}});
+                CHECK(r.state == ReadState::Success && r.scalar_space);
+                const auto *id = find_compound_field(r, "id");
+                const auto *st = find_compound_field(r, "state");
+                const auto *label = find_compound_field(r, "label");
+                CHECK(id && id->data.i64[0] == 42);
+                CHECK(st && compound_cell_value(st->type, st->data, 0) == "Critical (2)");
+                CHECK(label &&
+                      decode_string(label->data.strings[0], label->type).logical == "root");
+            }
+            if (rank1) {
+                const auto r = read_attr_c(
+                    "/", rank1->name, {0, 0, {"id", "score", "state", "tag"}});
+                CHECK(r.state == ReadState::Success);
+                CHECK_U64(r.total_records, 3);
+                CHECK_U64(r.count, 3);
+                const auto *tag = find_compound_field(r, "tag");
+                const auto *st = find_compound_field(r, "state");
+                CHECK(tag && decode_string(tag->data.strings[1], tag->type).logical == "B");
+                CHECK(st && compound_cell_value(st->type, st->data, 1) == "未定义 (7)");
+                CHECK(read_attr_c("/", rank1->name, {1, 0, {"id"}}).state == ReadState::Error);
+                CHECK(read_attr_c("/", rank1->name, {0, 2, {"id"}}).state == ReadState::Error);
+                CHECK(read_attr_c("/", rank1->name, {0, 3, {"id"}}).state == ReadState::Success);
+            }
+            if (rank2) {
+                const auto r = read_attr_c("/", rank2->name, {0, 0, {"id"}});
+                CHECK(r.state == ReadState::Unsupported);
+                CHECK(r.fields.empty());
+            }
+        }
+    }
+    {
+        auto attrs = file.list_attributes("/group_attrs");
+        CHECK(attrs.ok());
+        if (attrs.ok()) {
+            const auto *scalar = find_attr(attrs.value(), "grp_attr_scalar");
+            const auto *rank1 = find_attr(attrs.value(), "grp_attr_rank1");
+            const auto *rank2 = find_attr(attrs.value(), "grp_attr_rank2");
+            const auto *unsupported = find_attr(attrs.value(), "grp_attr_unsupported");
+            CHECK(scalar && rank1 && rank2 && unsupported);
+            if (scalar) {
+                const auto r = read_attr_c("/group_attrs", scalar->name, {0, 0, {"i64", "u64"}});
+                const auto *i = find_compound_field(r, "i64");
+                const auto *u = find_compound_field(r, "u64");
+                CHECK(i && i->data.i64[0] == std::numeric_limits<int64_t>::min());
+                CHECK(u && u->data.u64[0] == UINT64_MAX);
+            }
+            if (rank1) {
+                const auto r = read_attr_c("/group_attrs", rank1->name, {0, 0, {"i64", "u64"}});
+                CHECK(r.state == ReadState::Success && r.count == 2);
+                const auto *i = find_compound_field(r, "i64");
+                CHECK(i && i->data.i64[0] == -9007199254740993LL && i->data.i64[1] == 0);
+            }
+            if (rank2) {
+                CHECK(read_attr_c("/group_attrs", rank2->name, {0, 0, {"i64"}}).state ==
+                      ReadState::Unsupported);
+            }
+            if (unsupported) {
+                const auto ok = read_attr_c("/group_attrs", unsupported->name,
+                                            {0, 0, {"id", "label", "status"}});
+                CHECK(ok.state == ReadState::Success);
+                const auto *id = find_compound_field(ok, "id");
+                CHECK(id && id->data.i64[0] == 99);
+                const auto bad =
+                    read_attr_c("/group_attrs", unsupported->name, {0, 0, {"position"}});
+                CHECK(bad.state == ReadState::Unsupported);
+                CHECK(bad.message.find("嵌套 Compound") != std::string::npos);
+            }
+        }
+    }
+    {
+        auto attrs = file.list_attributes("/group_attrs/sub");
+        CHECK(attrs.ok());
+        if (attrs.ok()) {
+            const auto *a = find_attr(attrs.value(), "sub_attr_scalar");
+            CHECK(a != nullptr);
+            if (a) {
+                const auto r = read_attr_c("/group_attrs/sub", a->name, {0, 0, {"a", "b"}});
+                CHECK(r.state == ReadState::Success);
+                const auto *va = find_compound_field(r, "a");
+                const auto *vb = find_compound_field(r, "b");
+                CHECK(va && va->data.i64[0] == -5);
+                CHECK(vb && vb->data.f32.size() == 1 && vb->data.f32[0] == 4.5f);
+            }
+        }
+    }
+    {
+        auto attrs = file.list_attributes("/annotated_compound");
+        CHECK(attrs.ok());
+        if (attrs.ok()) {
+            const auto *scalar = find_attr(attrs.value(), "ds_attr_scalar");
+            const auto *rank1 = find_attr(attrs.value(), "ds_attr_rank1");
+            const auto *rank2 = find_attr(attrs.value(), "ds_attr_rank2");
+            const auto *unsupported = find_attr(attrs.value(), "ds_attr_unsupported");
+            CHECK(scalar && rank1 && rank2 && unsupported);
+            if (scalar) {
+                const auto r = read_attr_c("/annotated_compound", scalar->name,
+                                           {0, 0, {"a", "b"}});
+                const auto *a = find_compound_field(r, "a");
+                CHECK(a && a->data.i64[0] == 5);
+            }
+            if (rank1) {
+                const auto r = read_attr_c("/annotated_compound", rank1->name,
+                                           {0, 0, {"a", "b"}});
+                CHECK(r.state == ReadState::Success && r.count == 3);
+            }
+            if (rank2) {
+                CHECK(read_attr_c("/annotated_compound", rank2->name, {0, 0, {"a"}}).state ==
+                      ReadState::Unsupported);
+            }
+            if (unsupported) {
+                const auto ok = read_attr_c("/annotated_compound", unsupported->name,
+                                            {0, 0, {"id", "status"}});
+                CHECK(ok.state == ReadState::Success);
+                const auto *id = find_compound_field(ok, "id");
+                CHECK(id && id->data.i64[0] == 55);
+            }
+        }
+    }
+    {
+        auto attrs = file.list_attributes("/named_compound_type");
+        CHECK(attrs.ok());
+        if (attrs.ok()) {
+            const auto *scalar = find_attr(attrs.value(), "nt_attr_scalar");
+            const auto *rank1 = find_attr(attrs.value(), "nt_attr_rank1");
+            const auto *rank2 = find_attr(attrs.value(), "nt_attr_rank2");
+            CHECK(scalar && rank1 && rank2);
+            if (scalar) {
+                const auto r = read_attr_c("/named_compound_type", scalar->name,
+                                           {0, 0, {"v", "w"}});
+                const auto *v = find_compound_field(r, "v");
+                const auto *w = find_compound_field(r, "w");
+                CHECK(v && v->data.i64[0] == -8);
+                CHECK(w && w->data.i64[0] == 9);
+            }
+            if (rank1) {
+                const auto r = read_attr_c("/named_compound_type", rank1->name,
+                                           {0, 0, {"v", "w"}});
+                CHECK(r.state == ReadState::Success && r.count == 2);
+            }
+            if (rank2) {
+                CHECK(read_attr_c("/named_compound_type", rank2->name, {0, 0, {"v"}}).state ==
+                      ReadState::Unsupported);
+            }
+        }
+    }
+
+    // Rank 2+ Dataset metadata only (never silently flattened).
+    {
+        const auto info = describe_dataset("/rank2_metadata");
+        CHECK(info.space.rank == 2 && info.space.dims == std::vector<uint64_t>({2, 3}));
+        const auto r = read_c("/rank2_metadata", {0, 1, {"id"}});
+        CHECK(r.state == ReadState::Unsupported);
+        CHECK(r.message.find("Rank 2+") != std::string::npos);
+        CHECK(r.fields.empty());
+    }
+
+    // Failure then valid retry on the same operation path.
+    {
+        const auto failed = read_c("/rank1_basic", {0, 4, {"i8"}},
+                                   ReadLimits{2, 0, 0, true, false});
+        CHECK(failed.state == ReadState::OverBudget);
+        const auto retried = read_c("/rank1_basic", {0, 4, {"i8"}},
+                                    ReadLimits{4, 0, 0, true, false});
+        CHECK(retried.state == ReadState::Success && retried.count == 4);
+    }
+
+    // HDF5 conversion/read failure on a corrupted gzip chunk, followed by a
+    // clean read and handle release.
+    {
+        auto count_open_objects = []() -> ssize_t {
+            return H5Fget_obj_count(static_cast<hid_t>(H5F_OBJ_ALL), H5F_OBJ_ALL);
+        };
+        const ssize_t baseline = count_open_objects();
+        const std::string good_path = "/tmp/h5b_compound_good.h5";
+        const std::string bad_path = "/tmp/h5b_compound_bad.h5";
+        haddr_t chunk_addr = 0;
+        {
+            hid_t f = H5Fcreate(good_path.c_str(), H5F_ACC_TRUNC, H5P_DEFAULT, H5P_DEFAULT);
+            CHECK(f >= 0);
+            if (f >= 0) {
+                hid_t t = H5Tcreate(H5T_COMPOUND, 4);
+                H5Tinsert(t, "value", 0, H5T_STD_I32LE);
+                const hsize_t dims[1] = {200};
+                hid_t s = H5Screate_simple(1, dims, nullptr);
+                hid_t p = H5Pcreate(H5P_DATASET_CREATE);
+                const hsize_t chunk[1] = {50};
+                H5Pset_chunk(p, 1, chunk);
+                H5Pset_deflate(p, 4);
+                hid_t d = H5Dcreate2(f, "chunked", t, s, H5P_DEFAULT, p, H5P_DEFAULT);
+                std::vector<int32_t> values(200);
+                for (size_t i = 0; i < values.size(); ++i) values[i] = static_cast<int32_t>(i);
+                CHECK(H5Dwrite(d, t, H5S_ALL, H5S_ALL, H5P_DEFAULT, values.data()) >= 0);
+                const hsize_t coord[1] = {0};
+                unsigned mask = 0;
+                hsize_t chunk_size = 0;
+                CHECK(H5Dget_chunk_info_by_coord(d, coord, &mask, &chunk_addr, &chunk_size) >= 0);
+                H5Dclose(d);
+                H5Pclose(p);
+                H5Sclose(s);
+                H5Tclose(t);
+                H5Fclose(f);
+            }
+        }
+        std::string bytes = read_whole_file(good_path);
+        if (!bytes.empty() && chunk_addr + 8 < bytes.size()) {
+            for (size_t i = 0; i < 8; ++i) {
+                bytes[static_cast<size_t>(chunk_addr) + i] = static_cast<char>(0xFF);
+            }
+            std::ofstream out(bad_path, std::ios::binary);
+            out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        }
+        {
+            auto bad = File::open_readonly(bad_path);
+            CHECK(bad.ok());
+            if (bad.ok()) {
+                auto desc = bad.value().describe("/chunked");
+                CHECK(desc.ok());
+                auto result = bad.value().read_compound(
+                    "/chunked", {0, 50, {"value"}}, ReadLimits{});
+                CHECK(result.ok());
+                if (result.ok()) {
+                    CHECK(result.value().state == ReadState::Error);
+                    CHECK(!result.value().message.empty());
+                    CHECK(result.value().fields.empty());
+                }
+            }
+        }
+        {
+            auto good = File::open_readonly(good_path);
+            CHECK(good.ok());
+            if (good.ok()) {
+                auto result = good.value().read_compound(
+                    "/chunked", {0, 50, {"value"}}, ReadLimits{});
+                CHECK(result.ok());
+                if (result.ok()) {
+                    CHECK(result.value().state == ReadState::Success);
+                    const auto *f = find_compound_field(result.value(), "value");
+                    CHECK(f && f->data.i64.size() == 50 && f->data.i64[49] == 49);
+                }
+            }
+        }
+        std::error_code ec;
+        std::filesystem::remove(good_path, ec);
+        std::filesystem::remove(bad_path, ec);
+        CHECK_U64(static_cast<uint64_t>(count_open_objects()),
+                  static_cast<uint64_t>(baseline));
+    }
+}
+
+void test_compound_session() {
+    using namespace h5b::core;
+    using namespace h5b::doc;
+    using namespace h5b::viewer;
+
+    auto opened = FileSession::open(sample_path("compounds.h5"));
+    CHECK(opened.ok());
+    if (!opened.ok()) return;
+    auto session = opened.take();
+    std::string error;
+
+    // Dataset previews / scalar/rank1/rank2 plans and viewer guards.
+    CHECK(session->navigate_to_path("/rank1_mixed", error));
+    {
+        DatasetViewState &view = *session->dataset_view();
+        CHECK_U64(view.compound.fields.size(), 6);
+        CHECK_TEXT(view.compound.fields[0], "id");
+        CHECK(view.compound_plan.state == ReadState::Success && view.compound_plan.read_allowed);
+        CHECK(view.read_attempted);
+        CHECK_U64(view.compound_read.count, 4);
+        CHECK_U64(session->stats().dataset_read_executions, 1);
+        CHECK(!supports_plot_view(*view.info));
+        CHECK(!supports_heatmap_view(*view.info));
+        CHECK(!session->set_dataset_view_mode(DatasetViewMode::Curve, error));
+        CHECK(error.find("Compound") != std::string::npos);
+        CHECK(!session->set_dataset_view_mode(DatasetViewMode::Heatmap, error));
+        CHECK(view.view_mode == DatasetViewMode::Table);
+
+        // Same field set, different display order: cache hit, no HDF5 read.
+        CompoundViewState reordered = view.compound;
+        std::reverse(reordered.fields.begin(), reordered.fields.end());
+        CHECK(session->set_compound_view_state(reordered, error));
+        CHECK_U64(session->stats().dataset_read_executions, 1);
+        CHECK(session->stats().dataset_read_requests >= 2);
+
+        // Different field set is cache-isolated.
+        CompoundViewState subset = reordered;
+        subset.fields = {"status", "id"};
+        CHECK(session->set_compound_view_state(subset, error));
+        CHECK_U64(session->stats().dataset_read_executions, 2);
+        const auto *id = find_compound_field(session->dataset_view()->compound_read, "id");
+        CHECK(id && id->data.i64[1] == -2);
+
+        // Returning to the original full field set reuses its cached result.
+        CompoundViewState full = view.compound;
+        CHECK(session->set_compound_view_state(full, error));
+        CHECK_U64(session->stats().dataset_read_executions, 2);
+
+        // Empty selection: valid, no read.
+        CompoundViewState empty = full;
+        compound_clear_fields(empty);
+        CHECK(session->set_compound_view_state(empty, error));
+        CHECK(session->dataset_view()->compound_plan.empty_selection);
+        CHECK(!session->dataset_view()->read_attempted);
+        CHECK_U64(session->stats().dataset_read_executions, 2);
+
+        // Unsupported field rejected with concrete reason and state preserved.
+        CompoundViewState bad = full;
+        bad.fields.push_back("position");
+        CHECK(!session->set_compound_view_state(bad, error));
+        CHECK(error.find("未知字段") != std::string::npos ||
+              error.find("不可读取") != std::string::npos);
+        CHECK(session->dataset_view()->compound.fields == empty.fields);
+
+        // Pagination range and invalid range retention / correction.
+        CompoundViewState paged = full;
+        paged.fields = {"id", "status"};
+        paged.page_size = 2;
+        paged.record_start = 2;
+        CHECK(session->set_compound_view_state(paged, error));
+        CHECK_U64(session->dataset_view()->compound_plan.start, 2);
+        CHECK_U64(session->dataset_view()->compound_plan.count, 2);
+        const auto *pid = find_compound_field(session->dataset_view()->compound_read, "id");
+        CHECK(pid && pid->data.i64.size() == 2 && pid->data.i64[0] == 3 &&
+              pid->data.i64[1] == 4);
+        const uint64_t exec_before_invalid = session->stats().dataset_read_executions;
+        CompoundViewState invalid = paged;
+        invalid.record_start = 50;
+        CHECK(!session->set_compound_view_state(invalid, error));
+        CHECK(session->dataset_view()->compound_plan.state == ReadState::InvalidRange);
+        CHECK_U64(session->dataset_view()->compound.record_start, 50);
+        CHECK(!session->dataset_view()->read_attempted);
+        CHECK_U64(session->stats().dataset_read_executions, exec_before_invalid);
+        invalid.record_start = 0;
+        CHECK(session->set_compound_view_state(invalid, error));
+        CHECK(session->dataset_view()->compound_plan.state == ReadState::Success);
+    }
+
+    // View state survives switching objects, refresh resets/invalidates.
+    {
+        CHECK(session->navigate_to_path("/rank2_metadata", error));
+        DatasetViewState &rank2 = *session->dataset_view();
+        CHECK(rank2.compound_plan.metadata_only);
+        CHECK(rank2.compound_plan.state == ReadState::Unsupported);
+        CHECK(!rank2.read_attempted);
+        CHECK(!session->set_compound_view_state(rank2.compound, error));
+        CHECK(!session->set_dataset_view_mode(DatasetViewMode::Curve, error));
+        CHECK(!session->set_dataset_view_mode(DatasetViewMode::Heatmap, error));
+
+        CHECK(session->navigate_to_path("/rank1_mixed", error));
+        CHECK(session->dataset_view()->compound.page_size == 2);
+        CHECK_U64(session->dataset_view()->compound.record_start, 0);
+        CHECK(session->dataset_view()->compound.fields ==
+              std::vector<std::string>({"id", "status"}));
+
+        CHECK(session->refresh_location(error));
+        DatasetViewState &fresh = *session->dataset_view();
+        CHECK_U64(fresh.compound.fields.size(), 6);
+        CHECK_U64(fresh.compound.record_start, 0);
+        CHECK(fresh.compound.page_size == default_settings().display.page_1d_default_elements);
+        CHECK(fresh.compound_plan.state == ReadState::Success);
+    }
+
+    // Budget rejection and retry after applying larger settings.
+    {
+        AppSettings tiny = default_settings();
+        tiny.resource.max_read_elements = 2;
+        session->apply_settings(tiny);
+        CompoundViewState paged = session->dataset_view()->compound;
+        paged.page_size = 4;
+        CHECK(!session->set_compound_view_state(paged, error));
+        CHECK(session->dataset_view()->compound_plan.state == ReadState::OverBudget);
+        const uint64_t before = session->stats().dataset_read_executions;
+        CHECK(!session->dataset_view()->read_attempted);
+        CHECK_U64(session->stats().dataset_read_executions, before);
+        paged.page_size = 2;
+        CHECK(session->set_compound_view_state(paged, error));
+        CHECK(session->dataset_view()->compound_plan.state == ReadState::Success);
+        session->apply_settings(AppSettings{});
+        CHECK(session->dataset_view()->compound_plan.state == ReadState::Success);
+        CHECK(session->dataset_view()->read_attempted);
+    }
+
+    // Scalar dataset and previews.
+    {
+        CHECK(session->navigate_to_path("/scalar_basic", error));
+        DatasetViewState &view = *session->dataset_view();
+        CHECK(view.compound_plan.read_allowed && view.compound_plan.count == 1);
+        CHECK(view.compound_read.scalar_space);
+        CompoundViewState full = view.compound;
+        CompoundViewState empty = view.compound;
+        compound_clear_fields(empty);
+        CHECK(session->set_compound_view_state(empty, error));
+        CHECK(!session->dataset_view()->read_attempted);
+        CHECK(session->set_compound_view_state(full, error));
+        CHECK(session->dataset_view()->read_attempted);
+
+        CHECK(session->navigate_to_path("/", error));
+        auto listing = session->current_listing();
+        CHECK(listing != nullptr);
+        if (listing) {
+            const ObjectEntry *entry = find_entry(*listing, "scalar_basic");
+            CHECK(entry != nullptr);
+            if (entry) {
+                const ObjectPreview preview =
+                    session->preview_for_entry(*entry, true);
+                CHECK(preview.kind == PreviewKind::Compound);
+                CHECK(preview.text.find("id=7") != std::string::npos);
+                CHECK(preview.text.find("value=2.5") != std::string::npos);
+            }
+        }
+    }
+
+    // Attribute previews, state, cached reads and budget distinction.
+    {
+        CHECK(session->navigate_to_path("/", error));
+        const auto &attrs = session->ensure_attributes("/");
+        CHECK(attrs.loaded && !attrs.failed);
+        const AttributeInfo *scalar = nullptr;
+        const AttributeInfo *rank1 = nullptr;
+        const AttributeInfo *rank2 = nullptr;
+        for (const auto &a : attrs.list.attributes) {
+            if (a.name == "attr_scalar_compound") scalar = &a;
+            if (a.name == "attr_rank1_compound") rank1 = &a;
+            if (a.name == "attr_rank2_compound") rank2 = &a;
+        }
+        CHECK(scalar && rank1 && rank2);
+        if (scalar) {
+            const ObjectPreview p = session->attribute_preview("/", *scalar, true);
+            CHECK(p.kind == PreviewKind::Compound);
+            CHECK(p.text.find("state=Critical (2)") != std::string::npos);
+            CHECK(p.has_value_for_copy || p.has_full_value);
+        }
+        if (rank2) {
+            const ObjectPreview p = session->attribute_preview("/", *rank2, true);
+            CHECK(p.kind == PreviewKind::Unsupported);
+            const CompoundPlan plan =
+                plan_compound_attribute(*rank2, default_compound_view_state(rank2->type),
+                                        true, session->settings());
+            CHECK(plan.metadata_only && plan.state == ReadState::Unsupported);
+        }
+        if (rank1) {
+            session->reset_stats();
+            const ObjectPreview p = session->attribute_preview("/", *rank1, true);
+            CHECK(p.kind == PreviewKind::Compound);
+            CHECK(p.text.find("Normal (0)") != std::string::npos);
+
+            const CompoundViewState &base =
+                session->compound_attribute_view("/", *rank1);
+            CHECK_U64(base.fields.size(), 4);
+            CompoundViewState state = base;
+            state.fields = {"tag", "id"};
+            CHECK(session->set_compound_attribute_view_state("/", *rank1, state, error));
+            CHECK_U64(session->stats().attribute_read_executions, 1);
+            const CompoundPlan plan =
+                plan_compound_attribute(*rank1, state, true, session->settings());
+            CHECK(plan.state == ReadState::Success);
+            CompoundSelection sel;
+            sel.fields = plan.fields;
+            const auto &cached = session->read_compound_attribute_cached(
+                "/", rank1->name, sel, plan.limits);
+            CHECK(cached.result_ok && cached.compound.state == ReadState::Success);
+            CHECK_U64(session->stats().attribute_read_executions, 2);
+            const auto *tag = find_compound_field(cached.compound, "tag");
+            CHECK(tag &&
+                  decode_string(tag->data.strings[0], tag->type).logical == "A");
+            // Same field set reordered: cache hit.
+            CompoundViewState swapped = state;
+            swapped.fields = {"id", "tag"};
+            CHECK(session->set_compound_attribute_view_state("/", *rank1, swapped, error));
+            sel.fields = swapped.fields;
+            const auto &again = session->read_compound_attribute_cached(
+                "/", rank1->name, sel, plan.limits);
+            CHECK(again.result_ok);
+            CHECK_U64(session->stats().attribute_read_executions, 2);
+            // Different field set: isolated cache entry.
+            CompoundViewState other = state;
+            other.fields = {"id"};
+            sel.fields = other.fields;
+            const auto &diff = session->read_compound_attribute_cached(
+                "/", rank1->name, sel, plan.limits);
+            CHECK(diff.result_ok);
+            CHECK_U64(session->stats().attribute_read_executions, 3);
+
+            // Refresh attribute invalidates attribute view state + cache.
+            CHECK(session->refresh_attributes("/", error));
+            const auto &refreshed_attrs = session->ensure_attributes("/");
+            const AttributeInfo *rank1_after = nullptr;
+            for (const auto &a : refreshed_attrs.list.attributes) {
+                if (a.name == "attr_rank1_compound") rank1_after = &a;
+            }
+            CHECK(rank1_after != nullptr);
+            if (rank1_after) {
+                CHECK_U64(session->compound_attribute_view("/", *rank1_after).fields.size(), 4);
+                const CompoundPlan after = plan_compound_attribute(
+                    *rank1_after, session->compound_attribute_view("/", *rank1_after), true,
+                    session->settings());
+                sel.fields = after.fields;
+                const auto &fresh = session->read_compound_attribute_cached(
+                    "/", rank1_after->name, sel, after.limits);
+                CHECK(fresh.result_ok);
+                CHECK_U64(session->stats().attribute_read_executions, 4);
+            }
+        }
+        // Preview budget uses NeedsExplicit, explicit detail budget uses OverBudget.
+        if (rank1) {
+            AppSettings cfg = session->settings();
+            cfg.resource.attr_preview_elements = 1;
+            session->apply_settings(cfg);
+            const auto &attrs2 = session->ensure_attributes("/");
+            const AttributeInfo *r1 = nullptr;
+            for (const auto &a : attrs2.list.attributes) {
+                if (a.name == "attr_rank1_compound") r1 = &a;
+            }
+            CHECK(r1 != nullptr);
+            if (r1) {
+                const ObjectPreview p = session->attribute_preview("/", *r1, true);
+                CHECK(p.kind == PreviewKind::NeedsExplicit);
+                const CompoundPlan preview_plan = plan_compound_attribute(
+                    *r1, default_compound_view_state(r1->type), false, session->settings());
+                CHECK(preview_plan.state == ReadState::NeedsExplicit);
+                cfg.resource.attr_explicit_elements = 1;
+                session->apply_settings(cfg);
+                const auto &attrs3 = session->ensure_attributes("/");
+                const AttributeInfo *r1b = nullptr;
+                for (const auto &a : attrs3.list.attributes) {
+                    if (a.name == "attr_rank1_compound") r1b = &a;
+                }
+                if (r1b) {
+                    const CompoundPlan explicit_plan = plan_compound_attribute(
+                        *r1b, default_compound_view_state(r1b->type), true,
+                        session->settings());
+                    CHECK(explicit_plan.state == ReadState::OverBudget);
+                }
+            }
+            session->apply_settings(AppSettings{});
+        }
+        // Mixed unsupported attribute: supported fields readable, nested rejected.
+        CHECK(session->navigate_to_path("/group_attrs", error));
+        const auto &gattrs = session->ensure_attributes("/group_attrs");
+        const AttributeInfo *mixed = nullptr;
+        for (const auto &a : gattrs.list.attributes) {
+            if (a.name == "grp_attr_unsupported") mixed = &a;
+        }
+        CHECK(mixed != nullptr);
+        if (mixed) {
+            const ObjectPreview p = session->attribute_preview("/group_attrs", *mixed, true);
+            CHECK(p.kind == PreviewKind::Compound);
+            CHECK(p.text.find("id=99") != std::string::npos);
+            CompoundViewState state = session->compound_attribute_view("/group_attrs", *mixed);
+            CHECK_U64(state.fields.size(), 3);
+            std::string err;
+            CHECK(!set_compound_field_selected(mixed->type, state, "position", true, err));
+            CHECK(err.find("嵌套 Compound") != std::string::npos);
+            state.fields = {"id", "status"};
+            CHECK(session->set_compound_attribute_view_state("/group_attrs", *mixed, state,
+                                                             error));
+            CompoundSelection sel;
+            sel.fields = state.fields;
+            const CompoundPlan plan =
+                plan_compound_attribute(*mixed, state, true, session->settings());
+            const auto &cached = session->read_compound_attribute_cached(
+                "/group_attrs", mixed->name, sel, plan.limits);
+            CHECK(cached.result_ok && cached.compound.state == ReadState::Success);
+            const auto *id = find_compound_field(cached.compound, "id");
+            CHECK(id && id->data.i64[0] == 99);
+        }
+    }
+
+    // Closing sessions releases all handles.
+    {
+        auto count_open_objects = []() -> ssize_t {
+            return H5Fget_obj_count(static_cast<hid_t>(H5F_OBJ_ALL), H5F_OBJ_ALL);
+        };
+        const ssize_t baseline = count_open_objects();
+        {
+            auto handle_session = open_session_sample("compounds.h5");
+            std::string e;
+            CHECK(handle_session->navigate_to_path("/rank1_mixed", e));
+            (void)handle_session->preview_for_location(true);
+            (void)handle_session->ensure_attributes("/");
+            (void)handle_session->read_compound_dataset_cached(
+                "/rank1_mixed", {0, 4, {"id", "status"}}, ReadLimits{});
+            CHECK(handle_session->navigate_to_path("/annotated_compound", e));
+            const auto &attrs = handle_session->ensure_attributes("/annotated_compound");
+            const AttributeInfo *rank1 = nullptr;
+            for (const auto &a : attrs.list.attributes) {
+                if (a.name == "ds_attr_rank1") rank1 = &a;
+            }
+            CHECK(rank1 != nullptr);
+            if (rank1) {
+                (void)handle_session->read_compound_attribute_cached(
+                    "/annotated_compound", rank1->name, {0, 0, {"a", "b"}}, ReadLimits{});
+            }
+        }
+        CHECK_U64(static_cast<uint64_t>(count_open_objects()),
+                  static_cast<uint64_t>(baseline));
+    }
+
+    // Regression spot-check: existing normal types still take their own paths.
+    {
+        auto other = open_session_sample("basic.h5");
+        std::string e;
+        CHECK(other->navigate_to_path("/data/response", e));
+        CHECK(supports_plot_view(*other->dataset_view()->info));
+        CHECK(other->dataset_view()->read.state == ReadState::Success);
     }
 }
 
@@ -6580,8 +8059,8 @@ int main() {
     std::cout << "HDF5 " << h5b::core::hdf5_version_string() << " core tests\n";
     std::vector<std::pair<std::string, std::string>> snapshots;
     for (const char *name : {"basic.h5", "types.h5", "containers.h5", "ranges.h5",
-                             "plots.h5", "h04_2.h5", "enums.h5", "special.h5",
-                             "vds_source.h5"}) {
+                             "plots.h5", "h04_2.h5", "enums.h5", "compounds.h5",
+                             "special.h5", "vds_source.h5"}) {
         const std::string path = sample_path(name);
         snapshots.emplace_back(path, read_whole_file(path));
     }
@@ -6596,8 +8075,11 @@ int main() {
     test_session();
     test_session_cycles_and_autopreview();
     test_enum_model();
+    test_compound_model();
     test_content_plans();
     test_enums_file();
+    test_compounds_file();
+    test_compound_session();
     test_session_cache_retry_after_preview_budget();
     test_range_model();
     test_ranges_file_paging();

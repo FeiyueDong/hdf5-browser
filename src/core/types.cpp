@@ -271,6 +271,138 @@ const TypeInfo *value_base_type(const TypeInfo &type) {
     return &type;
 }
 
+CompoundMemberSupport analyze_compound_member(const TypeInfo &member_type) {
+    CompoundMemberSupport out;
+    const TypeInfo &type = member_type;
+    if (type.truncated) {
+        out.reason = "类型描述被截断，暂不支持读取";
+        return out;
+    }
+    switch (type.type_class) {
+        case TypeClass::Integer: {
+            const auto kind = supported_value_kind(type);
+            if (!kind) {
+                out.reason = "暂不支持读取非标准整数类型";
+                return out;
+            }
+            out.readable = true;
+            out.kind = *kind;
+            out.memory_size = type.size;
+            out.result_size = sizeof(int64_t);
+            return out;
+        }
+        case TypeClass::Float: {
+            const auto kind = supported_value_kind(type);
+            if (!kind) {
+                out.reason = "暂不支持读取非标准浮点类型";
+                return out;
+            }
+            out.readable = true;
+            out.kind = *kind;
+            out.memory_size = type.size;
+            out.result_size = (*kind == ValueKind::Float32) ? sizeof(float) : sizeof(double);
+            return out;
+        }
+        case TypeClass::String: {
+            if (type.variable_length) {
+                out.reason = "暂不支持读取可变长度字符串";
+                return out;
+            }
+            if (!type.size_known || type.size == 0) {
+                out.reason = "暂不支持读取大小无效的固定长度字符串";
+                return out;
+            }
+            if (type.cset != StringCset::Ascii && type.cset != StringCset::Utf8) {
+                out.reason = "暂不支持读取该字符集的固定长度字符串";
+                return out;
+            }
+            if (type.str_pad == StringPad::Unknown) {
+                out.reason = "暂不支持读取未知填充规则的固定长度字符串";
+                return out;
+            }
+            out.readable = true;
+            out.kind = ValueKind::String;
+            out.special_decode = true;
+            out.memory_size = type.size;
+            out.result_size = type.size;
+            return out;
+        }
+        case TypeClass::Enum: {
+            const auto kind = supported_value_kind(type);
+            if (!kind ||
+                (*kind != ValueKind::Int64 && *kind != ValueKind::UInt64) ||
+                !type.super || type.super->type_class != TypeClass::Integer ||
+                !type.super->size_known || type.super->size == 0) {
+                out.reason = "暂不支持读取非标准基础类型的 Enum";
+                return out;
+            }
+            out.readable = true;
+            out.kind = *kind;
+            out.special_decode = true;
+            out.memory_size = type.super->size;
+            out.result_size = sizeof(int64_t);
+            return out;
+        }
+        case TypeClass::Compound:
+            out.reason = "暂不支持读取嵌套 Compound";
+            return out;
+        case TypeClass::Array:
+            out.reason = "暂不支持读取 H5T_ARRAY";
+            return out;
+        case TypeClass::Vlen:
+            out.reason = "暂不支持读取 Vlen";
+            return out;
+        case TypeClass::Reference:
+            out.reason = "暂不支持读取 HDF5 Reference";
+            return out;
+        case TypeClass::Opaque:
+            out.reason = "暂不支持读取 Opaque";
+            return out;
+        case TypeClass::Bitfield:
+            out.reason = "暂不支持读取 Bitfield";
+            return out;
+        case TypeClass::Time:
+            out.reason = "暂不支持读取 Time 类型";
+            return out;
+        case TypeClass::Complex:
+            out.reason = "暂不支持读取 Complex 类型";
+            return out;
+        case TypeClass::Unknown:
+            break;
+    }
+    out.reason = "未知类型，暂不支持读取";
+    return out;
+}
+
+bool compute_compound_memory_layout(const std::vector<size_t> &memory_sizes,
+                                    const std::vector<size_t> &result_sizes,
+                                    uint64_t record_count, CompoundMemoryLayout &out) {
+    out = CompoundMemoryLayout{};
+    if (memory_sizes.size() != result_sizes.size()) return false;
+    uint64_t record_size = 0;
+    uint64_t result_record_size = 0;
+    for (size_t i = 0; i < memory_sizes.size(); ++i) {
+        const uint64_t mem = static_cast<uint64_t>(memory_sizes[i]);
+        const uint64_t res = static_cast<uint64_t>(result_sizes[i]);
+        if (mem > std::numeric_limits<uint64_t>::max() - record_size) return false;
+        if (res > std::numeric_limits<uint64_t>::max() - result_record_size) return false;
+        record_size += mem;
+        result_record_size += res;
+    }
+    uint64_t temporary_bytes = 0;
+    uint64_t final_bytes = 0;
+    uint64_t total_bytes = 0;
+    if (!checked_mul_u64(record_count, record_size, temporary_bytes)) return false;
+    if (!checked_mul_u64(record_count, result_record_size, final_bytes)) return false;
+    if (temporary_bytes > std::numeric_limits<uint64_t>::max() - final_bytes) return false;
+    total_bytes = temporary_bytes + final_bytes;
+    out.record_size = record_size;
+    out.temporary_bytes = temporary_bytes;
+    out.final_bytes = final_bytes;
+    out.total_bytes = total_bytes;
+    return true;
+}
+
 bool type_is_variable_size(const TypeInfo &type) {
     if (type.variable_length) return true;
     if (type.type_class == TypeClass::Vlen) return true;

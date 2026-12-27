@@ -2,6 +2,7 @@
 
 #include "core/path.hpp"
 #include "platform/path.hpp"
+#include "viewer/compound_view.hpp"
 #include "viewer/content.hpp"
 #include "viewer/format.hpp"
 #include "viewer/heatmap_view.hpp"
@@ -67,6 +68,47 @@ std::string attribute_cache_key(const std::string &path, const std::string &name
     key += '|';
     key += name;
     return key;
+}
+
+std::string compound_cache_key(const char *prefix, const std::string &path,
+                               const std::string &attr_name,
+                               const core::CompoundSelection &selection,
+                               const core::TypeInfo &type) {
+    std::string key = prefix;
+    key += '|';
+    key += std::to_string(path.size());
+    key += ':';
+    key += path;
+    key += '|';
+    key += std::to_string(attr_name.size());
+    key += ':';
+    key += attr_name;
+    key += "|s" + std::to_string(selection.start);
+    key += "|c" + std::to_string(selection.count);
+    key += "|f";
+    key += viewer::canonical_compound_fields(selection.fields);
+    key += "|t";
+    key += viewer::compound_type_signature(type);
+    return key;
+}
+
+std::string compound_attr_view_key(const std::string &object_path, const std::string &attr_name) {
+    std::string key;
+    key += std::to_string(object_path.size());
+    key += ':';
+    key += object_path;
+    key += '\x1f';
+    key += attr_name;
+    return key;
+}
+
+uint64_t compound_read_bytes(const core::CompoundRead &read) {
+    uint64_t bytes = 0;
+    for (const auto &field : read.fields) {
+        bytes += static_cast<uint64_t>(field.data.approximate_bytes());
+        bytes += field.name.size();
+    }
+    return bytes;
 }
 
 std::string preview_cache_key(const std::string &path) { return "P|" + path; }
@@ -309,9 +351,31 @@ void FileSession::revalidate_dataset_view(DatasetViewState &view, const std::str
     view.plan_dirty = false;
     view.read_attempted = false;
     view.read = core::DataRead{};
+    view.compound_read = core::CompoundRead{};
+    view.compound_plan = viewer::CompoundPlan{};
     view.error.clear();
     if (!view.info) {
         view.plan = viewer::ContentPlan{};
+        return;
+    }
+    if (view.info->type.type_class == core::TypeClass::Compound) {
+        view.compound_plan =
+            viewer::plan_compound_dataset(*view.info, view.compound, settings_);
+        if (view.compound_plan.state == core::ReadState::Success &&
+            view.compound_plan.read_allowed) {
+            core::CompoundSelection selection;
+            selection.start = view.compound_plan.start;
+            selection.count = view.compound_plan.count;
+            selection.fields = view.compound_plan.fields;
+            const ReadCacheEntry &cached =
+                read_compound_dataset_cached(path, selection, view.compound_plan.limits);
+            view.read_attempted = true;
+            if (cached.result_ok) {
+                view.compound_read = cached.compound;
+            } else {
+                view.error = cached.error;
+            }
+        }
         return;
     }
     if (view.view_mode == viewer::DatasetViewMode::Heatmap &&
@@ -354,13 +418,17 @@ std::shared_ptr<DatasetViewState> FileSession::prepare_dataset_view(
     view->range = viewer::default_range_state(*info, settings_);
     view->plot_state = viewer::default_plot_state(*info);
     view->heatmap = viewer::default_heatmap_state();
+    if (info->type.type_class == core::TypeClass::Compound) {
+        view->compound = viewer::default_compound_view_state(info->type, settings_);
+    }
     view->plan_dirty = true;
     revalidate_dataset_view(*view, path);
     // Once the main view has read a scalar / text / small fully selected
     // value, refresh the cached preview so the preview panel and Group list
     // reflect the actual main-view result. Range views keep their compact
     // 8-element preview instead of joining a whole page/window.
-    if (view->plan.pre_state == core::ReadState::Success && view->plan.read_allowed &&
+    if (info->type.type_class != core::TypeClass::Compound &&
+        view->plan.pre_state == core::ReadState::Success && view->plan.read_allowed &&
         view->plan.range_kind == viewer::RangeViewKind::None &&
         (view->plan.presentation == viewer::ContentPresentation::Scalar ||
          view->plan.presentation == viewer::ContentPresentation::Text ||
@@ -530,6 +598,14 @@ bool FileSession::go_up(std::string &error) {
 
 void FileSession::invalidate_attribute_caches(const std::string &object_path) {
     attribute_states_.erase(object_path);
+    const std::string view_prefix =
+        std::to_string(object_path.size()) + ":" + object_path + std::string(1, '\x1f');
+    for (auto it = compound_attr_views_.begin(); it != compound_attr_views_.end();) {
+        if (it->first.compare(0, view_prefix.size(), view_prefix) == 0)
+            it = compound_attr_views_.erase(it);
+        else
+            ++it;
+    }
     for (auto it = attribute_preview_cache_.begin(); it != attribute_preview_cache_.end();) {
         if (it->second.path == object_path)
             it = attribute_preview_cache_.erase(it);
@@ -624,6 +700,26 @@ void FileSession::invalidate_group_refresh(const std::string &root) {
     for (auto it = attribute_states_.begin(); it != attribute_states_.end();) {
         if (path_in_scope(it->first, root, true))
             it = attribute_states_.erase(it);
+        else
+            ++it;
+    }
+    for (auto it = compound_attr_views_.begin(); it != compound_attr_views_.end();) {
+        const size_t colon = it->first.find(':');
+        bool erase = false;
+        if (colon != std::string::npos) {
+            size_t len = 0;
+            try {
+                len = static_cast<size_t>(std::stoull(it->first.substr(0, colon)));
+            } catch (...) {
+                len = 0;
+            }
+            if (colon + 1 + len <= it->first.size()) {
+                const std::string path = it->first.substr(colon + 1, len);
+                erase = path_in_scope(path, root, true);
+            }
+        }
+        if (erase)
+            it = compound_attr_views_.erase(it);
         else
             ++it;
     }
@@ -774,10 +870,76 @@ bool FileSession::set_dataset_range(const viewer::RangeViewState &requested,
     return true;
 }
 
+bool FileSession::set_compound_view_state(const viewer::CompoundViewState &requested,
+                                          std::string &error) {
+    error.clear();
+    if (location_.kind != core::ObjectKind::Dataset || !dataset_view_ || !dataset_view_->info) {
+        error = "当前未打开 Dataset，无法更新 Compound 视图状态。";
+        return false;
+    }
+    DatasetViewState &view = *dataset_view_;
+    if (view.info->type.type_class != core::TypeClass::Compound) {
+        error = "当前 Dataset 不是 Compound 类型。";
+        return false;
+    }
+    std::string validation;
+    if (!viewer::validate_compound_fields(view.info->type, requested.fields, validation)) {
+        error = validation;
+        return false;
+    }
+    view.compound = requested;
+    revalidate_dataset_view(view, location_.path);
+    if (!view.error.empty()) {
+        error = view.error;
+        return false;
+    }
+    if (view.compound_plan.state != core::ReadState::Success) {
+        error = view.compound_plan.note;
+        return false;
+    }
+    if (view.read_attempted && view.compound_read.state != core::ReadState::Success) {
+        error = view.compound_read.message.empty() ? "Compound 读取失败"
+                                                   : view.compound_read.message;
+        return false;
+    }
+    return true;
+}
+
+const viewer::CompoundViewState &FileSession::compound_attribute_view(
+    const std::string &object_path, const core::AttributeInfo &attr) {
+    const std::string key = compound_attr_view_key(object_path, attr.name);
+    auto it = compound_attr_views_.find(key);
+    if (it == compound_attr_views_.end()) {
+        viewer::CompoundViewState state =
+            viewer::default_compound_view_state(attr.type, settings_);
+        it = compound_attr_views_.emplace(key, std::move(state)).first;
+    }
+    return it->second;
+}
+
+bool FileSession::set_compound_attribute_view_state(const std::string &object_path,
+                                                    const core::AttributeInfo &attr,
+                                                    const viewer::CompoundViewState &requested,
+                                                    std::string &error) {
+    error.clear();
+    std::string validation;
+    if (!viewer::validate_compound_fields(attr.type, requested.fields, validation)) {
+        error = validation;
+        return false;
+    }
+    compound_attr_views_[compound_attr_view_key(object_path, attr.name)] = requested;
+    return true;
+}
+
 bool FileSession::set_dataset_view_mode(viewer::DatasetViewMode mode, std::string &error) {
     error.clear();
     if (location_.kind != core::ObjectKind::Dataset || !dataset_view_ || !dataset_view_->info) {
         error = "当前未打开 Dataset，无法切换表格/曲线视图。";
+        return false;
+    }
+    if (dataset_view_->info->type.type_class == core::TypeClass::Compound &&
+        mode != viewer::DatasetViewMode::Table) {
+        error = "Compound 复合数据不支持曲线和热图视图（请使用独立 Compound 记录表格）。";
         return false;
     }
     if (mode == viewer::DatasetViewMode::Curve &&
@@ -1322,6 +1484,44 @@ viewer::ObjectPreview FileSession::compute_dataset_preview(
     if (!info) {
         return make_state_preview(PreviewKind::Error, "缺少 Dataset 元数据", path, true);
     }
+    if (info->type.type_class == core::TypeClass::Compound) {
+        CompoundViewState state = default_compound_view_state(info->type, settings_);
+        if (!info->space.is_scalar() && info->space.rank == 1) {
+            state.page_size = settings_.resource.list_elements == 0
+                                  ? info->space.dims[0]
+                                  : settings_.resource.list_elements;
+        }
+        AppSettings preview_cfg = settings_;
+        preview_cfg.resource.max_read_elements = settings_.resource.list_elements;
+        preview_cfg.resource.max_read_bytes = settings_.resource.list_read_bytes;
+        const CompoundPlan plan = plan_compound_dataset(*info, state, preview_cfg);
+        if (plan.state != core::ReadState::Success) {
+            return make_state_preview(plan.state, plan.note);
+        }
+        if (!plan.read_allowed) {
+            return make_state_preview(
+                PreviewKind::Compound,
+                "Compound（" + std::to_string(info->type.members.size()) + " 成员）",
+                plan.note.empty() ? "无可读取字段" : plan.note, false);
+        }
+        if (!on_demand && !can_spend_auto_preview_bytes(plan.total_bytes)) {
+            return make_pending_preview();
+        }
+        core::CompoundSelection selection;
+        selection.start = plan.start;
+        selection.count = plan.count;
+        selection.fields = plan.fields;
+        const ReadCacheEntry &cached =
+            read_compound_dataset_cached(path, selection, plan.limits);
+        ObjectPreview preview;
+        if (!cached.result_ok) {
+            preview = make_state_preview(PreviewKind::Error, "读取失败", cached.error, true);
+        } else {
+            preview = make_compound_preview(info->type, info->space, cached.compound, settings_);
+        }
+        if (!on_demand) spend_auto_preview(cached.bytes);
+        return preview;
+    }
     const ContentPlan plan = plan_dataset_preview(*info, settings_);
     if (plan.pre_state != core::ReadState::Success) {
         return make_state_preview(plan.pre_state, plan.note);
@@ -1516,6 +1716,45 @@ viewer::ObjectPreview FileSession::attribute_preview(const std::string &object_p
     const auto it = attribute_preview_cache_.find(key);
     if (it != attribute_preview_cache_.end()) return it->second.preview;
 
+    auto store_preview = [&](const ObjectPreview &preview) {
+        const uint64_t attr_preview_limit = settings_.resource.attribute_preview_cache_entries;
+        if (attr_preview_limit != 0 && attribute_preview_cache_.size() >= attr_preview_limit)
+            attribute_preview_cache_.clear();
+        attribute_preview_cache_[key] =
+            AttributePreviewCacheEntry{object_path, attr.name, preview};
+        return preview;
+    };
+
+    if (attr.type.type_class == core::TypeClass::Compound) {
+        const CompoundViewState state =
+            default_compound_view_state(attr.type, settings_);
+        const CompoundPlan plan = plan_compound_attribute(attr, state, false, settings_);
+        if (plan.state != core::ReadState::Success) {
+            return store_preview(make_state_preview(plan.state, plan.note));
+        }
+        if (!plan.read_allowed) {
+            return store_preview(make_state_preview(
+                PreviewKind::Compound,
+                "Compound（" + std::to_string(attr.type.members.size()) + " 成员）",
+                plan.note.empty() ? "无可读取字段" : plan.note, false));
+        }
+        if (!on_demand && !can_spend_auto_attribute_bytes(plan.total_bytes)) {
+            return make_pending_preview();
+        }
+        core::CompoundSelection selection;
+        selection.fields = plan.fields;
+        const ReadCacheEntry &cached =
+            read_compound_attribute_cached(object_path, attr.name, selection, plan.limits);
+        ObjectPreview preview;
+        if (!cached.result_ok) {
+            preview = make_state_preview(PreviewKind::Error, "读取失败", cached.error, true);
+        } else {
+            preview = make_compound_preview(attr.type, attr.space, cached.compound, settings_);
+        }
+        if (!on_demand) spend_auto_attribute(cached.bytes);
+        return store_preview(preview);
+    }
+
     const ContentPlan plan = plan_attribute_content(attr, false, settings_);
     if (plan.pre_state != core::ReadState::Success) {
         ObjectPreview preview = make_state_preview(plan.pre_state, plan.note);
@@ -1666,6 +1905,102 @@ const ReadCacheEntry &FileSession::read_attribute_cached(const std::string &obje
     }
     const bool success =
         entry.result_ok && entry.read.state == core::ReadState::Success;
+    return store_read_cache(success ? ok_key : fail_key, std::move(entry));
+}
+
+const ReadCacheEntry &FileSession::read_compound_dataset_cached(
+    const std::string &path, const core::CompoundSelection &selection,
+    const core::ReadLimits &limits) {
+    ++stats_.dataset_read_requests;
+    core::TypeInfo type_info;
+    if (dataset_view_ && location_.kind == core::ObjectKind::Dataset &&
+        location_.path == path && dataset_view_->info) {
+        type_info = dataset_view_->info->type;
+    } else {
+        auto described = file_->describe(path);
+        if (described.ok() && described.value().dataset) {
+            type_info = described.value().dataset->type;
+        }
+    }
+    const std::string base = compound_cache_key("CD", path, "", selection, type_info);
+    const std::string ok_key = base + "|ok";
+    if (auto ok = read_cache_.find(ok_key); ok != read_cache_.end()) {
+        ++stats_.dataset_cache_hits;
+        ok->second.stamp = ++read_cache_stamp_;
+        return ok->second;
+    }
+    const std::string fail_key = base + "|lim:" + limits_signature(limits);
+    if (auto failed = read_cache_.find(fail_key); failed != read_cache_.end()) {
+        ++stats_.dataset_cache_hits;
+        failed->second.stamp = ++read_cache_stamp_;
+        return failed->second;
+    }
+
+    ++stats_.dataset_read_executions;
+    ReadCacheEntry entry;
+    entry.object_path = path;
+    entry.is_attribute = false;
+    entry.is_compound = true;
+    auto result = file_->read_compound(path, selection, limits);
+    if (!result.ok()) {
+        entry.result_ok = false;
+        entry.error = result.error();
+    } else {
+        entry.result_ok = true;
+        entry.compound = result.take();
+        entry.bytes = compound_read_bytes(entry.compound);
+    }
+    const bool success =
+        entry.result_ok && entry.compound.state == core::ReadState::Success;
+    return store_read_cache(success ? ok_key : fail_key, std::move(entry));
+}
+
+const ReadCacheEntry &FileSession::read_compound_attribute_cached(
+    const std::string &object_path, const std::string &attribute_name,
+    const core::CompoundSelection &selection, const core::ReadLimits &limits) {
+    ++stats_.attribute_read_requests;
+    core::TypeInfo type_info;
+    auto &attrs = attribute_states_[object_path];
+    if (!attrs.loaded && !attrs.failed) {
+        ensure_attributes(object_path);
+    }
+    for (const auto &attr : attrs.list.attributes) {
+        if (attr.name == attribute_name) {
+            type_info = attr.type;
+            break;
+        }
+    }
+    const std::string base =
+        compound_cache_key("CA", object_path, attribute_name, selection, type_info);
+    const std::string ok_key = base + "|ok";
+    if (auto ok = read_cache_.find(ok_key); ok != read_cache_.end()) {
+        ++stats_.attribute_cache_hits;
+        ok->second.stamp = ++read_cache_stamp_;
+        return ok->second;
+    }
+    const std::string fail_key = base + "|lim:" + limits_signature(limits);
+    if (auto failed = read_cache_.find(fail_key); failed != read_cache_.end()) {
+        ++stats_.attribute_cache_hits;
+        failed->second.stamp = ++read_cache_stamp_;
+        return failed->second;
+    }
+
+    ++stats_.attribute_read_executions;
+    ReadCacheEntry entry;
+    entry.object_path = object_path;
+    entry.is_attribute = true;
+    entry.is_compound = true;
+    auto result = file_->read_compound_attribute(object_path, attribute_name, selection, limits);
+    if (!result.ok()) {
+        entry.result_ok = false;
+        entry.error = result.error();
+    } else {
+        entry.result_ok = true;
+        entry.compound = result.take();
+        entry.bytes = compound_read_bytes(entry.compound);
+    }
+    const bool success =
+        entry.result_ok && entry.compound.state == core::ReadState::Success;
     return store_read_cache(success ? ok_key : fail_key, std::move(entry));
 }
 

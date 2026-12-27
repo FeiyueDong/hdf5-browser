@@ -2,6 +2,7 @@
 
 #include "core/file.hpp"
 #include "core/model.hpp"
+#include "viewer/compound_view.hpp"
 #include "viewer/content.hpp"
 #include "viewer/heatmap_view.hpp"
 #include "viewer/plot_view.hpp"
@@ -46,8 +47,10 @@ struct AttributeState {
 struct ReadCacheEntry {
     bool result_ok = false;
     bool is_attribute = false;
+    bool is_compound = false;
     std::string object_path;
     core::DataRead read;
+    core::CompoundRead compound;
     std::string error;
     uint64_t bytes = 0;
     uint64_t stamp = 0;
@@ -77,6 +80,10 @@ struct DatasetViewState {
     viewer::DatasetViewMode view_mode = viewer::DatasetViewMode::Table;
     viewer::PlotViewState plot_state;
     viewer::HeatmapViewState heatmap;
+    // H04-4 Compound view state and latest plan/read result.
+    viewer::CompoundViewState compound;
+    viewer::CompoundPlan compound_plan;
+    core::CompoundRead compound_read;
 };
 
 struct PlotCacheEntry {
@@ -163,6 +170,17 @@ public:
     // plan error state (no HDF5 read is performed) and returns false.
     bool set_dataset_range(const viewer::RangeViewState &requested, std::string &error);
 
+    // H04-4 Compound view state. Revalidates/reads through the shared read
+    // cache; changing display order with the same field set reuses cache.
+    bool set_compound_view_state(const viewer::CompoundViewState &requested,
+                                 std::string &error);
+    const viewer::CompoundViewState &compound_attribute_view(
+        const std::string &object_path, const core::AttributeInfo &attr);
+    bool set_compound_attribute_view_state(const std::string &object_path,
+                                           const core::AttributeInfo &attr,
+                                           const viewer::CompoundViewState &requested,
+                                           std::string &error);
+
     // H04-1 curve view. Mode/request updates never read HDF5; plot data is
     // built lazily by ensure_plot_data and cached separately from read data.
     bool set_dataset_view_mode(viewer::DatasetViewMode mode, std::string &error);
@@ -225,6 +243,12 @@ public:
     const ReadCacheEntry &read_attribute_cached(const std::string &object_path,
                                                 const std::string &attribute_name,
                                                 const core::ReadLimits &limits);
+    const ReadCacheEntry &read_compound_dataset_cached(const std::string &path,
+                                                       const core::CompoundSelection &selection,
+                                                       const core::ReadLimits &limits);
+    const ReadCacheEntry &read_compound_attribute_cached(
+        const std::string &object_path, const std::string &attribute_name,
+        const core::CompoundSelection &selection, const core::ReadLimits &limits);
 
 private:
     FileSession(std::unique_ptr<core::File> file, std::string file_path,
@@ -302,6 +326,7 @@ private:
     std::unordered_map<std::string, PreviewCacheEntry> preview_cache_;
     std::unordered_map<std::string, AttributePreviewCacheEntry> attribute_preview_cache_;
     std::unordered_map<std::string, AttributeState> attribute_states_;
+    std::unordered_map<std::string, viewer::CompoundViewState> compound_attr_views_;
     SessionStats stats_;
 
     // Data read cache.
