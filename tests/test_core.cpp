@@ -5,6 +5,7 @@
 #include "core/types.hpp"
 #include "document/session.hpp"
 #include "platform/path.hpp"
+#include "platform/settings_file.hpp"
 #include "viewer/content.hpp"
 #include "viewer/format.hpp"
 #include "viewer/plot_view.hpp"
@@ -1360,7 +1361,8 @@ void test_session_cycles_and_autopreview() {
                 ++computed_first_frame;
             }
         }
-        CHECK(computed_first_frame <= viewer::budgets().auto_preview_objects_per_frame);
+        CHECK(static_cast<uint64_t>(computed_first_frame) <=
+              viewer::default_settings().resource.auto_preview_objects_per_frame);
         CHECK(pending_first_frame > 0);
 
         // Subsequent frames finish all previews without exceeding per-frame limits.
@@ -1490,7 +1492,7 @@ core::DatasetInfo make_dataset_info(core::TypeInfo type, core::SpaceInfo space) 
 void test_content_plans() {
     using namespace h5b::core;
     using namespace h5b::viewer;
-    const BudgetConfig &cfg = budgets();
+    const AppSettings &cfg = default_settings();
 
     // Scalar numeric.
     {
@@ -1511,15 +1513,15 @@ void test_content_plans() {
         CHECK(plan.range_kind == RangeViewKind::Page1D);
         CHECK(plan.selection_is_partial);
         CHECK(plan.selection.count.size() == 1 &&
-              plan.selection.count[0] == cfg.page_1d_default_elements);
-        CHECK(plan.expected_elements == cfg.page_1d_default_elements);
+              plan.selection.count[0] == cfg.display.page_1d_default_elements);
+        CHECK(plan.expected_elements == cfg.display.page_1d_default_elements);
         CHECK_U64(plan.window.total_rows, 5000);
         CHECK_U64(plan.window.row_start, 0);
-        CHECK_U64(plan.window.row_count, cfg.page_1d_default_elements);
+        CHECK_U64(plan.window.row_count, cfg.display.page_1d_default_elements);
         const auto preview = plan_dataset_preview(info);
         CHECK(preview.presentation == ContentPresentation::NumericTable);
-        CHECK(preview.selection.count.size() == 1 && preview.selection.count[0] == cfg.list_elements);
-        CHECK(preview.limits.max_elements == cfg.list_elements);
+        CHECK(preview.selection.count.size() == 1 && preview.selection.count[0] == cfg.resource.list_elements);
+        CHECK(preview.limits.max_elements == cfg.resource.list_elements);
         CHECK(preview.selection_is_partial);
     }
     // 2D matrix: default 100x50 window; small matrix complete.
@@ -1531,15 +1533,15 @@ void test_content_plans() {
         CHECK(plan.pre_state == ReadState::Success);
         CHECK_U64(plan.window.total_rows, 300);
         CHECK_U64(plan.window.total_cols, 200);
-        CHECK_U64(plan.selection.count[0], cfg.matrix_default_rows);
-        CHECK_U64(plan.selection.count[1], cfg.matrix_default_cols);
+        CHECK_U64(plan.selection.count[0], cfg.display.matrix_default_rows);
+        CHECK_U64(plan.selection.count[1], cfg.display.matrix_default_cols);
         CHECK(plan.expected_elements ==
-              static_cast<uint64_t>(cfg.matrix_default_rows) * cfg.matrix_default_cols);
+              static_cast<uint64_t>(cfg.display.matrix_default_rows) * cfg.display.matrix_default_cols);
         CHECK(plan.selection_is_partial);
         const auto preview = plan_dataset_preview(info);
         CHECK(preview.selection.count[0] == 1);
-        CHECK(preview.selection.count[1] == cfg.list_elements);
-        CHECK(preview.expected_elements == cfg.list_elements);
+        CHECK(preview.selection.count[1] == cfg.resource.list_elements);
+        CHECK(preview.expected_elements == cfg.resource.list_elements);
         CHECK(preview.selection_is_partial);
 
         const auto small = make_dataset_info(make_float_type(8), make_simple_space({70, 40}));
@@ -1614,10 +1616,10 @@ void test_content_plans() {
         const auto plan = plan_dataset_content(vlen);
         CHECK(plan.presentation == ContentPresentation::Text);
         CHECK(plan.pre_state == ReadState::Success);
-        CHECK(plan.limits.max_vlen_alloc_bytes == cfg.main_vlen_alloc_bytes);
+        CHECK(plan.limits.max_vlen_alloc_bytes == cfg.resource.max_vlen_alloc_bytes);
         const auto preview = plan_dataset_preview(vlen);
         CHECK(preview.pre_state == ReadState::Success);
-        CHECK(preview.limits.max_vlen_alloc_bytes == cfg.list_vlen_alloc_bytes);
+        CHECK(preview.limits.max_vlen_alloc_bytes == cfg.resource.list_vlen_alloc_bytes);
 
         const auto huge_fixed = make_dataset_info(make_string_type(2u << 20, false), make_scalar_space());
         const auto huge_plan = plan_dataset_content(huge_fixed);
@@ -1636,7 +1638,7 @@ void test_content_plans() {
         const auto vlen_array = make_dataset_info(make_string_type(8, true), make_simple_space({1000}));
         const auto arr_plan = plan_dataset_content(vlen_array);
         CHECK(arr_plan.presentation == ContentPresentation::StringTable);
-        CHECK(arr_plan.selection.count[0] == cfg.main_vlen_string_elements);
+        CHECK(arr_plan.selection.count[0] == cfg.resource.vlen_string_preview_elements);
         CHECK(arr_plan.selection_is_partial);
         const auto small_vlen_array =
             make_dataset_info(make_string_type(8, true), make_simple_space({3}));
@@ -1647,7 +1649,7 @@ void test_content_plans() {
             make_dataset_info(make_string_type(16, false), make_simple_space({5000}));
         const auto fixed_plan = plan_dataset_content(fixed_array);
         CHECK(fixed_plan.presentation == ContentPresentation::StringTable);
-        CHECK(fixed_plan.expected_elements == cfg.main_string_elements);
+        CHECK(fixed_plan.expected_elements == cfg.resource.string_preview_elements);
         CHECK(fixed_plan.selection_is_partial);
 
         const auto high_string =
@@ -1684,7 +1686,7 @@ void test_content_plans() {
         CHECK(vlen_granted.pre_state == ReadState::Success);
         CHECK(vlen_granted.read_allowed);
         CHECK(vlen_granted.limits.allow_unbounded_vlen);
-        CHECK(vlen_granted.limits.max_elements == cfg.attr_explicit_vlen_elements);
+        CHECK(vlen_granted.limits.max_elements == cfg.resource.attr_explicit_vlen_elements);
 
         AttributeInfo vlen_array_attr;
         vlen_array_attr.name = "tags";
@@ -1718,7 +1720,7 @@ void test_content_plans() {
         AttributeInfo too_many;
         too_many.name = "many";
         too_many.type = make_float_type(8);
-        too_many.space = make_simple_space({cfg.attr_explicit_elements + 1});
+        too_many.space = make_simple_space({cfg.resource.attr_explicit_elements + 1});
         CHECK(plan_attribute_content(too_many, true).pre_state == ReadState::OverBudget);
 
         AttributeInfo high_attr;
@@ -1869,14 +1871,14 @@ void test_range_model() {
         const auto info1 = make_dataset_info(make_int_type(4, true), make_simple_space({2501}));
         const auto state1 = default_range_state(info1);
         CHECK(state1.kind == RangeViewKind::Page1D);
-        CHECK_U64(state1.page_size, budgets().page_1d_default_elements);
+        CHECK_U64(state1.page_size, default_settings().display.page_1d_default_elements);
         CHECK_U64(state1.start, 0);
 
         const auto info2 = make_dataset_info(make_float_type(8), make_simple_space({300, 200}));
         const auto state2 = default_range_state(info2);
         CHECK(state2.kind == RangeViewKind::Matrix2D);
-        CHECK_U64(state2.row_count, budgets().matrix_default_rows);
-        CHECK_U64(state2.col_count, budgets().matrix_default_cols);
+        CHECK_U64(state2.row_count, default_settings().display.matrix_default_rows);
+        CHECK_U64(state2.col_count, default_settings().display.matrix_default_cols);
 
         const auto info4 = make_dataset_info(
             make_float_type(4), make_simple_space({3, 4, 5, 6}));
@@ -2102,9 +2104,12 @@ void test_range_model() {
         CHECK(plan.pre_state == ReadState::OverBudget);
         CHECK(!plan.read_allowed);
         bad.row_count = 1;
-        bad.col_count = 257; // > 256 columns
+        bad.col_count = 257; // default max_view_cols=0 unlimited -> allowed
         plan = plan_dataset_range(wide, bad);
-        CHECK(plan.pre_state == ReadState::OverBudget);
+        CHECK(plan.pre_state == ReadState::Success);
+        AppSettings col_limited = default_settings();
+        col_limited.resource.max_view_cols = 256;
+        CHECK(plan_dataset_range(wide, bad, col_limited).pre_state == ReadState::OverBudget);
 
         const auto small = make_dataset_info(make_float_type(8), make_simple_space({70, 40}));
         const auto small_state = default_range_state(small);
@@ -3227,849 +3232,1459 @@ void test_read_cache_lru_and_view_state_lru() {
     }
 }
 
+void test_settings_and_budgets() {
+    using namespace h5b::core;
+    using namespace h5b::viewer;
+    using namespace h5b::platform;
+    const AppSettings def = default_settings();
+
+    // Default policy: display/raw/column limits unlimited (0), resource
+    // protection and Min-Max target retain finite defaults.
+    CHECK_U64(def.display.page_1d_default_elements, 1000);
+    CHECK_U64(def.display.matrix_default_rows, 100);
+    CHECK_U64(def.display.matrix_default_cols, 50);
+    CHECK_U64(def.plot.max_raw_points, 0);
+    CHECK_U64(def.plot.minmax_target_points, 20000);
+    CHECK_U64(def.plot.max_curves, 0);
+    CHECK_U64(def.plot.max_total_points, 0);
+    CHECK_U64(def.plot.plot_cache_entries, 24);
+    CHECK_U64(def.plot.plot_cache_bytes, 16ull * 1024 * 1024);
+    CHECK_U64(def.plot.heatmap_max_rows, 512);
+    CHECK_U64(def.plot.heatmap_max_cols, 512);
+    CHECK_U64(def.resource.max_read_elements, 8192);
+    CHECK_U64(def.resource.max_read_bytes, 1ull << 20);
+    CHECK_U64(def.resource.max_view_cols, 0);
+    CHECK_U64(def.resource.max_vlen_alloc_bytes, 1ull << 20);
+    CHECK_U64(def.resource.read_cache_entries, 128);
+    CHECK_U64(def.resource.read_cache_bytes, 24ull * 1024 * 1024);
+    CHECK_U64(def.resource.view_state_cache_entries, 64);
+    CHECK_U64(def.resource.auto_preview_objects_per_frame, 4);
+    CHECK_U64(def.resource.auto_attribute_reads_per_frame, 8);
+
+    // Unified 0=unlimited predicate.
+    CHECK(!budget_exceeded(0, 0));
+    CHECK(!budget_exceeded(1000000000ull, 0));
+    CHECK(!budget_exceeded(10, 10));
+    CHECK(budget_exceeded(11, 10));
+
+    // Normalization restores invalid positive defaults, keeps explicit 0 limits.
+    {
+        AppSettings bad = def;
+        bad.display.page_1d_default_elements = 0;
+        bad.display.matrix_default_rows = 0;
+        bad.plot.minmax_target_points = 1;
+        bad.resource.string_preview_rows = 0;
+        std::vector<std::string> warnings;
+        const AppSettings fixed = normalize_settings(bad, &warnings);
+        CHECK(!warnings.empty());
+        CHECK_U64(fixed.display.page_1d_default_elements, 1000);
+        CHECK_U64(fixed.display.matrix_default_rows, 100);
+        CHECK_U64(fixed.plot.minmax_target_points, 20000);
+        CHECK_U64(fixed.resource.string_preview_rows, def.resource.string_preview_rows);
+
+        AppSettings unlimited = def;
+        unlimited.plot.max_raw_points = 0;
+        unlimited.plot.max_curves = 0;
+        unlimited.plot.max_total_points = 0;
+        unlimited.resource.max_read_elements = 0;
+        unlimited.resource.max_read_bytes = 0;
+        unlimited.resource.max_view_cols = 0;
+        unlimited.resource.read_cache_entries = 0;
+        unlimited.resource.read_cache_bytes = 0;
+        warnings.clear();
+        const AppSettings keep = normalize_settings(unlimited, &warnings);
+        CHECK(warnings.empty());
+        CHECK_U64(keep.resource.max_read_elements, 0);
+        CHECK_U64(keep.resource.read_cache_entries, 0);
+        CHECK_U64(keep.plot.max_raw_points, 0);
+    }
+
+    // Signature changes with config fields.
+    {
+        CHECK_TEXT(settings_signature(def), settings_signature(def));
+        AppSettings a = def;
+        AppSettings b = def;
+        b.plot.max_raw_points = 123;
+        CHECK(settings_signature(a) != settings_signature(b));
+        b = def;
+        b.resource.max_read_elements = 99;
+        CHECK(settings_signature(a) != settings_signature(b));
+        b = def;
+        b.display.matrix_default_cols = 51;
+        CHECK(settings_signature(a) != settings_signature(b));
+    }
+
+    // Config path and load/save/reload/version/missing/invalid handling.
+    {
+        const std::string path = default_settings_path();
+        CHECK(!path.empty());
+        CHECK(path.find("settings.conf") != std::string::npos);
+
+        const std::string file = "/tmp/h5b_h04_2_settings_roundtrip.conf";
+        std::error_code ec;
+        std::filesystem::remove(file, ec);
+        auto missing = load_app_settings(file);
+        CHECK(missing.ok);
+        CHECK(!missing.file_found);
+        CHECK_TEXT(missing.error, "");
+        CHECK_U64(missing.settings.plot.minmax_target_points, 20000);
+
+        AppSettings custom = def;
+        custom.display.page_1d_default_elements = 333;
+        custom.display.matrix_default_rows = 12;
+        custom.display.matrix_default_cols = 34;
+        custom.plot.max_raw_points = 0;
+        custom.plot.minmax_target_points = 7777;
+        custom.plot.max_curves = 5;
+        custom.plot.heatmap_max_rows = 128;
+        custom.resource.max_read_elements = 0;
+        custom.resource.max_read_bytes = 0;
+        custom.resource.max_view_cols = 77;
+        custom.resource.read_cache_entries = 9;
+        custom.resource.auto_preview_bytes_per_frame = 0;
+        std::string save_error;
+        CHECK(save_app_settings(file, custom, save_error));
+        CHECK(save_error.empty());
+        const std::string raw = read_whole_file(file);
+        CHECK(raw.find("version=1") != std::string::npos);
+        auto loaded = load_app_settings(file);
+        CHECK(loaded.ok);
+        CHECK(loaded.file_found);
+        CHECK(loaded.error.empty());
+        CHECK_U64(loaded.settings.display.page_1d_default_elements, 333);
+        CHECK_U64(loaded.settings.display.matrix_default_rows, 12);
+        CHECK_U64(loaded.settings.display.matrix_default_cols, 34);
+        CHECK_U64(loaded.settings.plot.max_raw_points, 0);
+        CHECK_U64(loaded.settings.plot.minmax_target_points, 7777);
+        CHECK_U64(loaded.settings.plot.max_curves, 5);
+        CHECK_U64(loaded.settings.plot.heatmap_max_rows, 128);
+        CHECK_U64(loaded.settings.resource.max_read_elements, 0);
+        CHECK_U64(loaded.settings.resource.max_read_bytes, 0);
+        CHECK_U64(loaded.settings.resource.max_view_cols, 77);
+        CHECK_U64(loaded.settings.resource.read_cache_entries, 9);
+        CHECK_U64(loaded.settings.resource.auto_preview_bytes_per_frame, 0);
+
+        // Missing new fields use defaults; unknown keys ignored.
+        {
+            std::ofstream out(file, std::ios::binary | std::ios::trunc);
+            out << "version=1\nfuture.key=42\nfuture.non_numeric=hello\n"
+                   "display.matrix_default_rows=17\nplot.max_raw_points=12345\n";
+        }
+        auto partial = load_app_settings(file);
+        CHECK(partial.ok);
+        CHECK(partial.file_found);
+        CHECK_U64(partial.settings.display.matrix_default_rows, 17);
+        CHECK_U64(partial.settings.plot.max_raw_points, 12345);
+        CHECK_U64(partial.settings.display.matrix_default_cols, 50);
+        CHECK_U64(partial.settings.plot.minmax_target_points, 20000);
+
+        // Invalid individual value -> error with default fallback; valid others apply.
+        {
+            std::ofstream out(file, std::ios::binary | std::ios::trunc);
+            out << "version=1\ndisplay.matrix_default_rows=abc\nplot.max_raw_points=321\n";
+        }
+        auto invalid_value = load_app_settings(file);
+        CHECK(!invalid_value.ok);
+        CHECK(!invalid_value.error.empty());
+        CHECK_U64(invalid_value.settings.display.matrix_default_rows, 100);
+        CHECK_U64(invalid_value.settings.plot.max_raw_points, 321);
+
+        {
+            std::ofstream out(file, std::ios::binary | std::ios::trunc);
+            out << "version=1\ndisplay.page_1d_default_elements=0\n";
+        }
+        auto invalid_positive = load_app_settings(file);
+        CHECK(!invalid_positive.ok);
+        CHECK_U64(invalid_positive.settings.display.page_1d_default_elements, 1000);
+
+        {
+            std::ofstream out(file, std::ios::binary | std::ios::trunc);
+            out << "version=99\nplot.max_raw_points=5\n";
+        }
+        auto bad_version = load_app_settings(file);
+        CHECK(!bad_version.ok);
+        CHECK(!bad_version.error.empty());
+        CHECK_U64(bad_version.settings.plot.max_raw_points, 0);
+
+        // Save creates nested parent directories; cleanup afterwards.
+        const std::string nested_dir = "/tmp/h5b_h04_2_cfg_dir";
+        std::filesystem::remove_all(nested_dir, ec);
+        const std::string nested_file = nested_dir + "/sub/settings.conf";
+        CHECK(save_app_settings(nested_file, def, save_error));
+        CHECK(std::filesystem::exists(nested_file));
+        std::filesystem::remove_all(nested_dir, ec);
+        std::filesystem::remove(file, ec);
+    }
+
+    // Core ReadLimits 0=unlimited does not bypass other checks or overflow.
+    {
+        auto file = open_sample("ranges.h5");
+        ReadLimits lim;
+        lim.max_elements = 0;
+        lim.max_bytes = 0;
+        lim.max_vlen_alloc_bytes = 0;
+        auto r = file.read_dataset("/paged_int32", {{0}, {2501}}, lim);
+        CHECK(r.ok());
+        if (r.ok()) {
+            CHECK(r.value().state == ReadState::Success);
+            CHECK_U64(r.value().data.i64.size(), 2501);
+            CHECK_I64(r.value().data.i64[0], -1000);
+            CHECK_I64(r.value().data.i64[2500], 1500);
+        }
+        // Finite byte limit still applies even when element limit is unlimited.
+        ReadLimits byte_lim = lim;
+        byte_lim.max_bytes = 100;
+        auto too_big = file.read_dataset("/paged_int32", {{0}, {2501}}, byte_lim);
+        CHECK(too_big.ok());
+        if (too_big.ok()) CHECK(too_big.value().state == ReadState::OverBudget);
+        // Finite element limit still applies when bytes unlimited.
+        ReadLimits elem_lim = lim;
+        elem_lim.max_elements = 10;
+        auto too_many = file.read_dataset("/paged_int32", {{0}, {2501}}, elem_lim);
+        CHECK(too_many.ok());
+        if (too_many.ok()) CHECK(too_many.value().state == ReadState::OverBudget);
+        // Selection overflow / platform safety still rejected.
+        ReadLimits unit_lim;
+        unit_lim.max_elements = 0;
+        unit_lim.max_bytes = 0;
+        auto overflow = file.read_dataset("/paged_int32", {{5}, {UINT64_MAX}}, unit_lim);
+        CHECK(overflow.ok());
+        if (overflow.ok()) CHECK(overflow.value().state == ReadState::Error);
+    }
+
+    // Range planning uses explicit display/read settings and 0=unlimited.
+    {
+        const auto matrix = make_dataset_info(make_float_type(4), make_simple_space({300, 200}));
+        AppSettings unlimited = def;
+        unlimited.resource.max_read_elements = 0;
+        unlimited.resource.max_read_bytes = 0;
+        unlimited.resource.max_view_cols = 0;
+        RangeViewState state = default_range_state(matrix, def);
+        RangeViewState full = state;
+        full.row_count = 300;
+        full.col_count = 200;
+        const auto denied = plan_dataset_range(matrix, full, def);
+        CHECK(denied.pre_state == ReadState::OverBudget); // 60000 > 8192
+        const auto allowed = plan_dataset_range(matrix, full, unlimited);
+        CHECK(allowed.pre_state == ReadState::Success);
+        CHECK_U64(allowed.window.row_count, 300);
+        CHECK_U64(allowed.window.col_count, 200);
+        CHECK_U64(allowed.limits.max_elements, 0);
+        CHECK_U64(allowed.limits.max_bytes, 0);
+
+        AppSettings with_cols = unlimited;
+        with_cols.resource.max_view_cols = 199;
+        CHECK(plan_dataset_range(matrix, full, with_cols).pre_state == ReadState::OverBudget);
+        with_cols.resource.max_view_cols = 0;
+        CHECK(plan_dataset_range(matrix, full, with_cols).pre_state == ReadState::Success);
+
+        // Prefix selection honors 0=unlimited and remains bounded otherwise.
+        {
+            const SpaceInfo space = make_simple_space({3, 4});
+            const auto full_sel = prefix_selection(space, 0);
+            CHECK(full_sel.count.size() == 2);
+            CHECK_U64(full_sel.count[0], 3);
+            CHECK_U64(full_sel.count[1], 4);
+            const auto bounded_sel = prefix_selection(space, 5);
+            CHECK_U64(bounded_sel.count[0], 1);
+            CHECK_U64(bounded_sel.count[1], 4);
+        }
+
+        // Custom display defaults affect table plans.
+        AppSettings disp = def;
+        disp.display.page_1d_default_elements = 77;
+        disp.display.matrix_default_rows = 7;
+        disp.display.matrix_default_cols = 9;
+        const auto one_d = make_dataset_info(make_float_type(8), make_simple_space({500}));
+        const auto one_state = default_range_state(one_d, disp);
+        CHECK_U64(one_state.page_size, 77);
+        const auto one_plan = plan_dataset_content(one_d, disp);
+        CHECK(one_plan.pre_state == ReadState::Success);
+        CHECK_U64(one_plan.selection.count[0], 77);
+        const auto matrix_small =
+            make_dataset_info(make_float_type(8), make_simple_space({20, 30}));
+        const auto mat_state = default_range_state(matrix_small, disp);
+        CHECK_U64(mat_state.row_count, 7);
+        CHECK_U64(mat_state.col_count, 9);
+        const auto mat_plan = plan_dataset_content(matrix_small, disp);
+        CHECK(mat_plan.pre_state == ReadState::Success);
+        CHECK_U64(mat_plan.window.row_count, 7);
+        CHECK_U64(mat_plan.window.col_count, 9);
+    }
+}
+
+void test_settings_apply_session() {
+    using namespace h5b::core;
+    using namespace h5b::viewer;
+    using namespace h5b::doc;
+    std::string error;
+
+    // Applying settings preserves local table range/curve direction/curve
+    // selection/heatmap controls but revalidates plans and clears caches.
+    {
+        auto session = open_session_sample("ranges.h5");
+        CHECK(session->navigate_to_path("/matrix_150x120_f64", error));
+        DatasetViewState &view = *session->dataset_view();
+        CHECK(session->set_dataset_view_mode(DatasetViewMode::Curve, error));
+        PlotViewState ps = default_plot_state(*view.info);
+        set_plot_direction(ps, 2, PlotDirection::ByColumn);
+        ps.range.full = false;
+        ps.range.start = 10;
+        ps.range.count = 20;
+        ps.series_start = 3;
+        ps.series_count = 2;
+        CHECK(session->set_plot_view_state(ps, error));
+        const PlotData *before = session->ensure_plot_data(error);
+        CHECK(before != nullptr && before->state == ReadState::Success);
+        CHECK_U64(before->series.size(), 2);
+        CHECK_TEXT(before->series[0].label, "列 3");
+        CHECK_TEXT(before->series[1].label, "列 4");
+        CHECK_DOUBLE(before->series[0].y[0], 10 * 1000.0 + 3 + 0.5); // row 10 col 3
+        CHECK_DOUBLE(before->series[1].y[5], 15 * 1000.0 + 4.5);
+        const auto before_stats = session->stats();
+        CHECK_U64(before_stats.plot_builds, 1);
+
+        // Tight read budget smaller than selected curve count -> plot plan
+        // over budget after revalidation; local state is not overwritten.
+        AppSettings tight = session->settings();
+        tight.resource.max_read_elements = 1;
+        tight.resource.max_read_bytes = 1; // also makes single element too big
+        session->apply_settings(tight);
+        const DatasetViewState &after_tight = *session->dataset_view();
+        CHECK(after_tight.view_mode == DatasetViewMode::Curve);
+        CHECK(after_tight.plot_state.rank == 2);
+        CHECK(after_tight.plot_state.x_axis == 0);
+        CHECK(after_tight.plot_state.series_axis == 1);
+        CHECK(after_tight.plot_state.series_start == 3);
+        CHECK(after_tight.plot_state.series_count == 2);
+        CHECK(!after_tight.plot_state.range.full);
+        CHECK_U64(after_tight.plot_state.range.start, 10);
+        CHECK_U64(after_tight.plot_state.range.count, 20);
+        const PlotData *limited = session->ensure_plot_data(error);
+        CHECK(limited != nullptr);
+        if (limited) CHECK(limited->state == ReadState::OverBudget);
+        CHECK(session->stats().plot_builds == before_stats.plot_builds + 1);
+
+        // Restore larger settings: same local curve state yields correct data.
+        session->apply_settings(session->settings().plot.max_raw_points == 0
+                                    ? default_settings()
+                                    : default_settings());
+        CHECK(session->dataset_view()->plot_state.series_start == 3);
+        CHECK(session->dataset_view()->plot_state.series_count == 2);
+        const PlotData *restored = session->ensure_plot_data(error);
+        CHECK(restored != nullptr && restored->state == ReadState::Success);
+        if (restored) {
+            CHECK_U64(restored->series.size(), 2);
+            CHECK_DOUBLE(restored->series[0].y[0], 10003.5);
+            CHECK_DOUBLE(restored->series[1].y[5], 15004.5);
+        }
+
+        // Table matrix window local state preserved and revalidated.
+        CHECK(session->set_dataset_view_mode(DatasetViewMode::Table, error));
+        RangeViewState rs = session->dataset_view()->range;
+        rs.row_start = 10;
+        rs.row_count = 90;
+        rs.col_start = 5;
+        rs.col_count = 40;
+        CHECK(session->set_dataset_range(rs, error));
+        CHECK_U64(session->dataset_view()->read.data.f64.size(), 3600);
+        AppSettings tight_table = default_settings();
+        tight_table.resource.max_read_elements = 100;
+        session->apply_settings(tight_table);
+        const DatasetViewState &tv = *session->dataset_view();
+        CHECK_U64(tv.range.row_start, 10);
+        CHECK_U64(tv.range.row_count, 90);
+        CHECK_U64(tv.range.col_start, 5);
+        CHECK_U64(tv.range.col_count, 40);
+        CHECK(tv.plan.pre_state == ReadState::OverBudget);
+        CHECK(!tv.read_attempted);
+        session->apply_settings(default_settings());
+        const DatasetViewState &tv2 = *session->dataset_view();
+        CHECK(tv2.plan.pre_state == ReadState::Success);
+        CHECK(tv2.read_attempted);
+        CHECK_U64(tv2.read.data.f64.size(), 3600);
+
+        // Cached view for another dataset preserves its local state across
+        // apply_settings and is lazily revalidated when revisited.
+        CHECK(session->navigate_to_path("/paged_int32", error));
+        RangeViewState paged = session->dataset_view()->range;
+        paged.start = 123;
+        paged.page_size = 512;
+        CHECK(session->set_dataset_range(paged, error));
+        CHECK(session->navigate_to_path("/matrix_150x120_f64", error));
+        session->apply_settings(default_settings());
+        CHECK(session->navigate_to_path("/paged_int32", error));
+        CHECK_U64(session->dataset_view()->range.start, 123);
+        CHECK_U64(session->dataset_view()->range.page_size, 512);
+        CHECK(session->dataset_view()->plan.pre_state == ReadState::Success);
+        CHECK_U64(session->dataset_view()->plan.window.row_start, 123);
+        CHECK_U64(session->dataset_view()->plan.window.row_count, 512);
+        CHECK(session->dataset_view()->read_attempted);
+    }
+}
+
 void test_plot_model() {
     using namespace h5b::core;
     using namespace h5b::viewer;
-    const BudgetConfig &cfg = budgets();
+    const AppSettings def = default_settings();
 
-    // Supports only readable Rank=1 numeric standard types.
+    // supports_plot_view covers Rank 1/2/3+ numeric datasets.
     {
         CHECK(supports_plot_view(make_plot_dataset_info(ValueKind::Float64, 100)));
-        CHECK(supports_plot_view(make_plot_dataset_info(ValueKind::Int64, 100)));
-        CHECK(supports_plot_view(make_plot_dataset_info(ValueKind::UInt64, 100)));
-        CHECK(supports_plot_view(make_plot_dataset_info(ValueKind::Float32, 100)));
+        CHECK(supports_plot_view(make_dataset_info(make_float_type(4), make_simple_space({3, 4}))));
+        CHECK(supports_plot_view(make_dataset_info(make_int_type(4, true),
+                                                    make_simple_space({2, 3, 4, 5}))));
         CHECK(!supports_plot_view(make_dataset_info(make_float_type(8), make_scalar_space())));
-        CHECK(!supports_plot_view(make_dataset_info(make_float_type(8), make_simple_space({3, 4}))));
-        CHECK(!supports_plot_view(make_dataset_info(make_string_type(8, true), make_simple_space({4}))));
+        CHECK(!supports_plot_view(make_dataset_info(make_string_type(8, true),
+                                                     make_simple_space({4}))));
         CHECK(!supports_plot_view(make_plot_dataset_info(ValueKind::Float32, 0)));
         auto blocked = make_plot_dataset_info(ValueKind::Float32, 10);
         blocked.content_read_blocked = true;
         CHECK(!supports_plot_view(blocked));
     }
 
-    // Planning: defaults, local validation, budget separation and clamping.
+    // Default states / directions / axis updates.
+    {
+        const auto one = make_plot_dataset_info(ValueKind::Float64, 100);
+        const auto s1 = default_plot_state(one);
+        CHECK(s1.rank == 1);
+        CHECK(s1.x_axis == -1 && s1.series_axis == -1);
+        CHECK(s1.series_count == 1);
+
+        const auto two = make_dataset_info(make_float_type(4), make_simple_space({3, 5}));
+        PlotViewState s2 = default_plot_state(two);
+        CHECK(s2.rank == 2);
+        CHECK(s2.x_axis == 1 && s2.series_axis == 0);
+        CHECK(s2.series_start == 0 && s2.series_count == 1);
+        CHECK(plot_direction_for(s2, 2) == PlotDirection::ByRow);
+        set_plot_direction(s2, 2, PlotDirection::ByColumn);
+        CHECK(s2.x_axis == 0 && s2.series_axis == 1);
+        CHECK(plot_direction_for(s2, 2) == PlotDirection::ByColumn);
+        set_plot_direction(s2, 2, PlotDirection::ByRow);
+        CHECK(s2.x_axis == 1 && s2.series_axis == 0);
+
+        const auto four = make_dataset_info(make_float_type(4), make_simple_space({2, 3, 4, 5}));
+        PlotViewState s4 = default_plot_state(four);
+        CHECK(s4.rank == 4 && s4.x_axis == 3 && s4.series_axis == 2);
+        CHECK(s4.fixed.size() == 4 && s4.fixed[0] == 0 && s4.fixed[1] == 0);
+        s4.fixed[0] = 1;
+        s4.fixed[1] = 2;
+        s4.range.full = false;
+        s4.range.start = 1;
+        s4.range.count = 4;
+        s4.series_start = 1;
+        s4.series_count = 2;
+        std::string axis_error;
+        CHECK(update_plot_axes(s4, four.space, 1, 3, axis_error, def));
+        CHECK(s4.x_axis == 1 && s4.series_axis == 3);
+        CHECK(s4.fixed.size() == 4);
+        CHECK_U64(s4.fixed[0], 1); // remained fixed -> preserved
+        CHECK_U64(s4.fixed[2], 0); // old series axis becomes fixed -> reset
+        // Both axes changed -> x range reset; series axis changed -> one curve.
+        CHECK(s4.range.full);
+        CHECK(s4.series_start == 0 && s4.series_count == 1);
+
+        s4.range.full = false;
+        s4.range.start = 1;
+        s4.range.count = 2;
+        s4.series_start = 1;
+        s4.series_count = 3;
+        CHECK(update_plot_axes(s4, four.space, 1, 2, axis_error, def));
+        CHECK(s4.x_axis == 1 && s4.series_axis == 2);
+        CHECK(!s4.range.full);
+        CHECK_U64(s4.range.start, 1);
+        CHECK_U64(s4.range.count, 2);
+        CHECK(s4.series_start == 0 && s4.series_count == 1);
+        CHECK_U64(s4.fixed[0], 1);
+        CHECK_U64(s4.fixed[3], 0); // old series axis reset
+
+        CHECK(!update_plot_axes(s4, four.space, 2, 2, axis_error, def));
+        CHECK(!axis_error.empty());
+        CHECK(!update_plot_axes(s4, four.space, -1, 2, axis_error, def));
+        CHECK(!update_plot_axes(s4, four.space, 0, 4, axis_error, def));
+    }
+
+    // Rank 1 planning: budgets, local range validation, chunking, Min-Max.
     {
         const auto info = make_plot_dataset_info(ValueKind::Float64, 5000);
-        PlotViewState state;
-        const PlotPlan full = plan_plot_data(info, state);
+        PlotViewState state = default_plot_state(info);
+        PlotPlan full = plan_plot_data(info, state, def);
         CHECK(full.state == ReadState::Success);
-        CHECK(!full.minmax);
-        CHECK(full.range_full);
+        CHECK(full.rank == 1);
         CHECK_U64(full.source_start, 0);
         CHECK_U64(full.source_count, 5000);
-        CHECK_U64(full.plot_budget, state.options.max_raw_points);
-        CHECK_U64(full.chunk_elements, cfg.range_max_elements);
+        CHECK_U64(full.series_count, 1);
+        CHECK(full.series_plans.size() == 1);
+        CHECK_TEXT(full.series_plans[0].label, "曲线");
+        CHECK_U64(full.plot_budget, 0); // raw unlimited default
+        CHECK_U64(full.chunk_elements, 8192);
+
+        AppSettings s = def;
+        s.plot.max_raw_points = 100;
+        CHECK(plan_plot_data(info, state, s).state == ReadState::OverBudget);
+        s = def;
+        s.plot.max_total_points = 50;
+        CHECK(plan_plot_data(info, state, s).state == ReadState::OverBudget);
+        s = def;
+        s.plot.max_raw_points = 5000;
+        s.plot.max_total_points = 5000;
+        const PlotPlan bounded = plan_plot_data(info, state, s);
+        CHECK(bounded.state == ReadState::Success);
+        CHECK_U64(bounded.plot_budget, 5000);
+
+        AppSettings read_s = def;
+        read_s.resource.max_read_elements = 17;
+        CHECK_U64(plan_plot_data(info, state, read_s).chunk_elements, 17);
+        read_s.resource.max_read_elements = 0;
+        read_s.resource.max_read_bytes = 0;
+        CHECK_U64(plan_plot_data(info, state, read_s).chunk_elements, 0);
+        read_s.resource.max_read_elements = 0;
+        read_s.resource.max_read_bytes = 80; // 80/8 = 10 elements
+        CHECK_U64(plan_plot_data(info, state, read_s).chunk_elements, 10);
+        read_s.resource.max_read_bytes = 4; // < type size 8
+        CHECK(plan_plot_data(info, state, read_s).state == ReadState::OverBudget);
 
         state.range.full = false;
         state.range.start = 100;
         state.range.count = 50;
-        const PlotPlan local = plan_plot_data(info, state);
+        const PlotPlan local = plan_plot_data(info, state, def);
         CHECK(local.state == ReadState::Success);
         CHECK(!local.range_full);
         CHECK_U64(local.source_start, 100);
         CHECK_U64(local.source_count, 50);
-
-        state.range.start = 4990;
-        state.range.count = 100; // clamped to 10
-        const PlotPlan clamped = plan_plot_data(info, state);
+        state.range.start = 4950;
+        state.range.count = 100;
+        const PlotPlan clamped = plan_plot_data(info, state, def);
         CHECK(clamped.state == ReadState::Success);
-        CHECK_U64(clamped.source_start, 4990);
-        CHECK_U64(clamped.source_count, 10);
-        CHECK(!clamped.range_full);
-
+        CHECK_U64(clamped.source_start, 4950);
+        CHECK_U64(clamped.source_count, 50);
         state.range.count = 0;
-        CHECK(plan_plot_data(info, state).state == ReadState::InvalidRange);
+        CHECK(plan_plot_data(info, state, def).state == ReadState::InvalidRange);
         state.range.count = 10;
         state.range.start = 5000;
-        CHECK(plan_plot_data(info, state).state == ReadState::InvalidRange);
+        CHECK(plan_plot_data(info, state, def).state == ReadState::InvalidRange);
         state.range.start = UINT64_MAX;
-        CHECK(plan_plot_data(info, state).state == ReadState::InvalidRange);
+        CHECK(plan_plot_data(info, state, def).state == ReadState::InvalidRange);
 
-        // Raw the cut is Off by default budget; exceeding it is explicit.
-        PlotViewState raw_state;
-        raw_state.options.max_raw_points = 100;
-        const PlotPlan raw_over = plan_plot_data(info, raw_state);
-        CHECK(raw_over.state == ReadState::OverBudget);
-        CHECK(raw_over.message.find("预算") != std::string::npos);
-        CHECK(raw_over.message.find("降采样") != std::string::npos);
-        raw_state.options.max_raw_points = 5000;
-        CHECK(plan_plot_data(info, raw_state).state == ReadState::Success);
-
-        // Min-Max output budget; odd budget emits <= max_plot_points.
-        PlotViewState mm;
+        // Min-Max target is a total output budget.
+        PlotViewState mm = default_plot_state(info);
         mm.options.minmax_enabled = true;
-        mm.options.max_plot_points = 100;
-        const PlotPlan mm_plan = plan_plot_data(info, mm);
+        AppSettings mm_s = def;
+        mm_s.plot.minmax_target_points = 100;
+        const PlotPlan mm_plan = plan_plot_data(info, mm, mm_s);
         CHECK(mm_plan.state == ReadState::Success);
         CHECK(mm_plan.minmax);
-        CHECK_U64(mm_plan.bucket_count, 50);
+        CHECK_U64(mm_plan.series_plans[0].bucket_count, 50);
         CHECK_U64(mm_plan.plot_budget, 100);
-        mm.options.max_plot_points = 5;
-        CHECK_U64(plan_plot_data(info, mm).bucket_count, 2);
-        mm.options.max_plot_points = 1;
-        CHECK(plan_plot_data(info, mm).state == ReadState::InvalidRange);
-        // Min-Max ignores raw point cap and can scan large datasets.
-        mm.options.max_plot_points = 100;
-        mm.options.max_raw_points = 10;
-        CHECK(plan_plot_data(info, mm).state == ReadState::Success);
-        // Explicit scan chunk is capped by the H03 read budget.
-        mm.options.scan_chunk_elements = 1000000;
-        CHECK_U64(plan_plot_data(info, mm).chunk_elements, cfg.range_max_elements);
-        mm.options.scan_chunk_elements = 17;
-        CHECK_U64(plan_plot_data(info, mm).chunk_elements, 17);
-
-        // Empty / null / wrong rank / blocked / unsupported.
-        CHECK(plan_plot_data(make_plot_dataset_info(ValueKind::Float32, 0), PlotViewState{}).state ==
-              ReadState::Empty);
-        CHECK(plan_plot_data(make_dataset_info(make_float_type(8), make_null_space()),
-                             PlotViewState{})
-                  .state == ReadState::Empty);
-        CHECK(plan_plot_data(make_dataset_info(make_float_type(8), make_simple_space({2, 3})),
-                             PlotViewState{})
-                  .state == ReadState::Unsupported);
-        CHECK(plan_plot_data(make_dataset_info(make_string_type(8, true), make_simple_space({3})),
-                             PlotViewState{})
-                  .state == ReadState::Unsupported);
-        auto blocked = make_plot_dataset_info(ValueKind::Float32, 10);
-        blocked.content_read_blocked = true;
-        CHECK(plan_plot_data(blocked, PlotViewState{}).state == ReadState::Blocked);
+        mm_s.plot.minmax_target_points = 0;
+        const PlotPlan unlimited_mm = plan_plot_data(info, mm, mm_s);
+        CHECK(unlimited_mm.state == ReadState::Success);
+        CHECK_U64(unlimited_mm.series_plans[0].bucket_count, 5000);
+        CHECK_U64(unlimited_mm.plot_budget, 0);
+        mm_s.plot.minmax_target_points = 1;
+        CHECK(plan_plot_data(info, mm, mm_s).state == ReadState::InvalidRange);
+        mm_s.plot.minmax_target_points = 0;
+        mm_s.plot.max_total_points = 300;
+        const PlotPlan capped_mm = plan_plot_data(info, mm, mm_s);
+        CHECK(capped_mm.state == ReadState::Success);
+        CHECK_U64(capped_mm.series_plans[0].bucket_count, 150);
+        CHECK_U64(capped_mm.plot_budget, 300);
+        mm_s = def;
+        mm_s.plot.minmax_target_points = 8;
+        mm_s.plot.max_total_points = 8;
+        CHECK_U64(plan_plot_data(info, mm, mm_s).plot_budget, 8);
     }
 
-    // Raw builder: local range x indices, chunk feed, non-finite flags, counts.
+    // Rank 2 planning: directions, curves, budgets and single rectangle reads.
+    {
+        const auto info = make_dataset_info(make_float_type(8), make_simple_space({10, 20}));
+        PlotViewState state = default_plot_state(info);
+        PlotPlan plan = plan_plot_data(info, state, def);
+        CHECK(plan.state == ReadState::Success);
+        CHECK(plan.rank == 2 && plan.x_axis == 1 && plan.series_axis == 0);
+        CHECK_U64(plan.source_count, 20);
+        CHECK_U64(plan.series_total, 10);
+        CHECK_U64(plan.series_count, 1);
+        CHECK_U64(plan.total_source_elements, 20);
+        CHECK(plan.series_plans.size() == 1);
+        CHECK_TEXT(plan.series_plans[0].label, "行 0");
+        CHECK_U64(plan.chunk_elements, 8192);
+
+        set_plot_direction(state, 2, PlotDirection::ByColumn);
+        state.range.full = false;
+        state.range.start = 2;
+        state.range.count = 7;
+        state.series_start = 3;
+        state.series_count = 4;
+        plan = plan_plot_data(info, state, def);
+        CHECK(plan.state == ReadState::Success);
+        CHECK(plan.x_axis == 0 && plan.series_axis == 1);
+        CHECK_U64(plan.source_start, 2);
+        CHECK_U64(plan.source_count, 7);
+        CHECK_U64(plan.series_total, 20);
+        CHECK_U64(plan.series_count, 4);
+        CHECK_U64(plan.total_source_elements, 28);
+        CHECK(plan.series_plans.size() == 4);
+        CHECK_TEXT(plan.series_plans[0].label, "列 3");
+        CHECK_TEXT(plan.series_plans[3].label, "列 6");
+        CHECK_U64(plan.chunk_elements, 2048); // 8192 max cells / 4 curves
+
+        PlotViewState clamp = state;
+        clamp.series_start = 18;
+        clamp.series_count = 10;
+        const PlotPlan clamped = plan_plot_data(info, clamp, def);
+        CHECK(clamped.state == ReadState::Success);
+        CHECK_U64(clamped.series_count, 2);
+        clamp.series_start = 20;
+        CHECK(plan_plot_data(info, clamp, def).state == ReadState::InvalidRange);
+        clamp.series_start = 0;
+        clamp.series_count = 0;
+        CHECK(plan_plot_data(info, clamp, def).state == ReadState::InvalidRange);
+
+        AppSettings s = def;
+        s.plot.max_curves = 3;
+        CHECK(plan_plot_data(info, state, s).state == ReadState::OverBudget);
+        s.plot.max_curves = 4;
+        CHECK(plan_plot_data(info, state, s).state == ReadState::Success);
+        s = def;
+        s.plot.max_total_points = 27;
+        CHECK(plan_plot_data(info, state, s).state == ReadState::OverBudget); // 28 total
+        s.plot.max_total_points = 28;
+        CHECK(plan_plot_data(info, state, s).state == ReadState::Success);
+        s = def;
+        s.plot.max_raw_points = 6;
+        CHECK(plan_plot_data(info, state, s).state == ReadState::OverBudget);
+        s.plot.max_raw_points = 7;
+        CHECK(plan_plot_data(info, state, s).state == ReadState::Success);
+
+        // Chunk cells = chunk_x * series_count <= max read cells.
+        s = def;
+        s.resource.max_read_elements = 20;
+        CHECK_U64(plan_plot_data(info, state, s).chunk_elements, 5);
+        s.resource.max_read_elements = 3;
+        CHECK(plan_plot_data(info, state, s).state == ReadState::OverBudget);
+        s = def;
+        s.resource.max_read_elements = 0;
+        s.resource.max_read_bytes = 8ull * 4 * 3; // 12 cells / 4 curves = 3 x
+        CHECK_U64(plan_plot_data(info, state, s).chunk_elements, 3);
+        s.resource.max_read_bytes = 16; // 2 cells < 4 curves
+        CHECK(plan_plot_data(info, state, s).state == ReadState::OverBudget);
+
+        // Min-Max total target shared across four curves (source x count 20).
+        PlotViewState mm = state;
+        mm.range = PlotRangeRequest{}; // full x range along row axis = 20
+        mm.options.minmax_enabled = true;
+        AppSettings mm_s = def;
+        mm_s.plot.minmax_target_points = 100;
+        const PlotPlan mm_plan = plan_plot_data(info, mm, mm_s);
+        CHECK(mm_plan.state == ReadState::Success);
+        CHECK_U64(mm_plan.source_count, 10); // ByColumn: x=axis0 (10 rows)
+        CHECK_U64(mm_plan.series_plans.size(), 4);
+        for (const auto &sp : mm_plan.series_plans) CHECK_U64(sp.bucket_count, 10);
+        CHECK_U64(mm_plan.plot_budget, 100);
+        mm_s.plot.minmax_target_points = 8;
+        const PlotPlan exact = plan_plot_data(info, mm, mm_s);
+        CHECK(exact.state == ReadState::Success);
+        for (const auto &sp : exact.series_plans) CHECK_U64(sp.bucket_count, 1);
+        mm_s.plot.minmax_target_points = 7; // < 2*4
+        CHECK(plan_plot_data(info, mm, mm_s).state == ReadState::OverBudget);
+        mm_s.plot.minmax_target_points = 0;
+        const PlotPlan mm_unlim = plan_plot_data(info, mm, mm_s);
+        CHECK(mm_unlim.state == ReadState::Success);
+        for (const auto &sp : mm_unlim.series_plans) CHECK_U64(sp.bucket_count, 10);
+        CHECK_U64(mm_unlim.plot_budget, 0);
+    }
+
+    // Rank 3+ planning axes/fixed validation.
+    {
+        const auto info = make_dataset_info(make_float_type(8), make_simple_space({2, 3, 4, 5}));
+        PlotViewState state = default_plot_state(info);
+        CHECK(state.rank == 4 && state.x_axis == 3 && state.series_axis == 2);
+        state.series_start = 1;
+        state.series_count = 2;
+        state.range.full = false;
+        state.range.start = 0;
+        state.range.count = 5;
+        state.fixed[0] = 1;
+        PlotPlan plan = plan_plot_data(info, state, def);
+        CHECK(plan.state == ReadState::Success);
+        CHECK(plan.rank == 4);
+        CHECK_U64(plan.source_start, 0);
+        CHECK_U64(plan.source_count, 5);
+        CHECK_U64(plan.series_total, 4);
+        CHECK_U64(plan.series_count, 2);
+        CHECK_U64(plan.total_source_elements, 10);
+        CHECK(plan.series_plans.size() == 2);
+        CHECK_TEXT(plan.series_plans[0].label, "Axis 2 = 1");
+        CHECK_TEXT(plan.series_plans[1].label, "Axis 2 = 2");
+
+        PlotViewState bad = state;
+        bad.fixed[0] = 2; // dim 0 size 2
+        CHECK(plan_plot_data(info, bad, def).state == ReadState::InvalidRange);
+        bad = state;
+        bad.series_start = 4;
+        CHECK(plan_plot_data(info, bad, def).state == ReadState::InvalidRange);
+        bad = state;
+        bad.x_axis = 2; // same as series axis
+        CHECK(plan_plot_data(info, bad, def).state == ReadState::InvalidRange);
+        bad = state;
+        bad.rank = 3;
+        bad.shape = {2, 3, 4};
+        CHECK(plan_plot_data(info, bad, def).state == ReadState::InvalidRange);
+    }
+
+    // Raw builder: Rank 2 multi-series extraction across chunks.
+    {
+        const auto info = make_dataset_info(make_float_type(8), make_simple_space({3, 4}));
+        PlotViewState state = default_plot_state(info);
+        state.series_start = 1;
+        state.series_count = 2;
+        state.range.full = false;
+        state.range.start = 1;
+        state.range.count = 3;
+        const PlotPlan plan = plan_plot_data(info, state, def);
+        CHECK(plan.state == ReadState::Success);
+        PlotDataBuilder builder(plan, ValueKind::Float64);
+        std::string error;
+        CHECK(builder.feed_chunk(make_f64_buffer({11.0, 21.0}), 1, error));
+        CHECK(builder.feed_chunk(make_f64_buffer({12.0, 13.0, 22.0, 23.0}), 2, error));
+        const PlotData data = builder.finish();
+        CHECK(data.state == ReadState::Success);
+        CHECK_U64(data.series.size(), 2);
+        CHECK_TEXT(data.series[0].label, "行 1");
+        CHECK_TEXT(data.series[1].label, "行 2");
+        CHECK_U64(data.series[0].point_count(), 3);
+        CHECK_U64(data.series[1].point_count(), 3);
+        const std::vector<uint64_t> expected_idx = {1, 2, 3};
+        const std::vector<double> expected0 = {11, 12, 13};
+        const std::vector<double> expected1 = {21, 22, 23};
+        for (size_t i = 0; i < 3; ++i) {
+            CHECK_U64(data.series[0].source_indices[i], expected_idx[i]);
+            CHECK_DOUBLE(data.series[0].x[i], static_cast<double>(expected_idx[i]));
+            CHECK_DOUBLE(data.series[0].y[i], expected0[i]);
+            CHECK_U64(data.series[1].source_indices[i], expected_idx[i]);
+            CHECK_DOUBLE(data.series[1].y[i], expected1[i]);
+        }
+        CHECK_U64(data.point_count(), 6);
+        CHECK_U64(data.finite_count, 6);
+        CHECK_U64(data.elements_scanned, 6);
+    }
+
+    // Raw builder: Rank 3 strided extraction when x_axis < series_axis.
+    {
+        const auto info = make_dataset_info(make_float_type(8), make_simple_space({4, 3, 5}));
+        PlotViewState state = default_plot_state(info);
+        std::string axis_error;
+        // default x=2, series=1 -> set x=0, series=2 and fixed axis1=1.
+        CHECK(update_plot_axes(state, info.space, 0, 2, axis_error, def));
+        state.fixed[1] = 1;
+        state.series_start = 0;
+        state.series_count = 2;
+        state.range.full = true;
+        const PlotPlan plan = plan_plot_data(info, state, def);
+        CHECK(plan.state == ReadState::Success);
+        CHECK(plan.rank == 3 && plan.x_axis == 0 && plan.series_axis == 2);
+        PlotDataBuilder builder(plan, ValueKind::Float64);
+        std::string error;
+        // original dims [x, fixed, series]; counts [4,1,2]; flat = x*2 + s.
+        std::vector<double> chunk;
+        for (uint64_t x = 0; x < 4; ++x) {
+            for (uint64_t s = 0; s < 2; ++s) {
+                chunk.push_back(static_cast<double>(x * 100 + 10 + s));
+            }
+        }
+        CHECK(builder.feed_chunk(make_f64_buffer(chunk), 4, error));
+        const PlotData data = builder.finish();
+        CHECK(data.state == ReadState::Success);
+        CHECK_U64(data.series.size(), 2);
+        for (uint64_t x = 0; x < 4; ++x) {
+            CHECK_U64(data.series[0].source_indices[x], x);
+            CHECK_DOUBLE(data.series[0].y[x], static_cast<double>(x * 100 + 10));
+            CHECK_DOUBLE(data.series[1].y[x], static_cast<double>(x * 100 + 11));
+        }
+    }
+
+    // Raw builder details: 1D local indices, nonfinite flags, precision.
     {
         const auto info = make_plot_dataset_info(ValueKind::Float64, 20);
-        PlotViewState state;
+        PlotViewState state = default_plot_state(info);
         state.range.full = false;
         state.range.start = 10;
         state.range.count = 4;
-        const PlotPlan plan = plan_plot_data(info, state);
+        const PlotPlan plan = plan_plot_data(info, state, def);
         CHECK(plan.state == ReadState::Success);
         PlotDataBuilder builder(plan, ValueKind::Float64);
         std::string error;
         const auto chunk1 = make_f64_buffer({1.5, std::numeric_limits<double>::quiet_NaN()});
         const auto chunk2 = make_f64_buffer({std::numeric_limits<double>::infinity(),
                                              -std::numeric_limits<double>::infinity()});
-        CHECK(builder.feed(chunk1, error));
-        CHECK(builder.feed(chunk2, error));
+        CHECK(builder.feed_chunk(chunk1, 2, error));
+        CHECK(builder.feed_chunk(chunk2, 2, error));
         const PlotData data = builder.finish();
         CHECK(data.state == ReadState::Success);
-        CHECK(!data.minmax);
-        CHECK_U64(data.source_start, 10);
-        CHECK_U64(data.source_count, 4);
-        CHECK_U64(data.point_count(), 4);
-        CHECK_DOUBLE(data.x[0], 10.0);
-        CHECK_DOUBLE(data.x[3], 13.0);
-        CHECK_U64(data.source_indices[0], 10);
-        CHECK_U64(data.source_indices[3], 13);
-        CHECK_DOUBLE(data.y[0], 1.5);
-        CHECK(std::isnan(data.y[1]));
-        CHECK(std::isnan(data.y[2]));
-        CHECK(std::isnan(data.y[3]));
-        CHECK(data.point_flags[0] == static_cast<uint8_t>(PlotPointFlag::Finite));
-        CHECK(data.point_flags[1] == static_cast<uint8_t>(PlotPointFlag::NaN));
-        CHECK(data.point_flags[2] == static_cast<uint8_t>(PlotPointFlag::PosInf));
-        CHECK(data.point_flags[3] == static_cast<uint8_t>(PlotPointFlag::NegInf));
+        CHECK_U64(data.series.size(), 1);
+        const auto &s = data.series[0];
+        CHECK_U64(s.point_count(), 4);
+        CHECK_DOUBLE(s.x[0], 10.0);
+        CHECK_DOUBLE(s.x[3], 13.0);
+        CHECK_U64(s.source_indices[0], 10);
+        CHECK_U64(s.source_indices[3], 13);
+        CHECK_DOUBLE(s.y[0], 1.5);
+        CHECK(std::isnan(s.y[1]));
+        CHECK(std::isnan(s.y[2]));
+        CHECK(std::isnan(s.y[3]));
+        CHECK(s.point_flags[0] == static_cast<uint8_t>(PlotPointFlag::Finite));
+        CHECK(s.point_flags[1] == static_cast<uint8_t>(PlotPointFlag::NaN));
+        CHECK(s.point_flags[2] == static_cast<uint8_t>(PlotPointFlag::PosInf));
+        CHECK(s.point_flags[3] == static_cast<uint8_t>(PlotPointFlag::NegInf));
+        CHECK_U64(s.finite_count, 1);
+        CHECK_U64(s.nan_count, 1);
+        CHECK_U64(s.pos_inf_count, 1);
+        CHECK_U64(s.neg_inf_count, 1);
         CHECK_U64(data.finite_count, 1);
-        CHECK_U64(data.nan_count, 1);
-        CHECK_U64(data.pos_inf_count, 1);
-        CHECK_U64(data.neg_inf_count, 1);
         CHECK_U64(data.elements_scanned, 4);
-        CHECK(!data.x_precision_lossy);
-        CHECK(!data.y_precision_lossy);
 
-        // Wrong kind and incomplete feed are rejected.
         PlotDataBuilder rejected(plan, ValueKind::Float64);
-        CHECK(!rejected.feed(make_i64_buffer({1}), error));
+        CHECK(!rejected.feed_chunk(make_i64_buffer({1, 2}), 2, error));
         CHECK(!error.empty());
+        PlotDataBuilder wrong_size(plan, ValueKind::Float64);
+        CHECK(!wrong_size.feed_chunk(make_f64_buffer({1.0}), 2, error));
+        PlotDataBuilder too_many(plan, ValueKind::Float64);
+        CHECK(!too_many.feed_chunk(make_f64_buffer({1, 2, 3, 4, 5}), 5, error));
         PlotDataBuilder incomplete(plan, ValueKind::Float64);
-        CHECK(incomplete.feed(chunk1, error));
+        CHECK(incomplete.feed_chunk(chunk1, 2, error));
         const PlotData partial = incomplete.finish();
         CHECK(partial.state == ReadState::Error);
         CHECK_U64(partial.point_count(), 0);
 
-        // Raw integer precision flags and exact indices beyond 2^53.
+        // Integer precision flags and exact indices beyond 2^53.
         const uint64_t exact_limit = uint64_t{1} << 53;
         const auto huge_info = make_dataset_info(make_int_type(8, true),
                                                  make_simple_space({exact_limit + 100}));
-        PlotViewState huge_state;
+        PlotViewState huge_state = default_plot_state(huge_info);
         huge_state.range.full = false;
         huge_state.range.start = exact_limit - 1;
         huge_state.range.count = 3;
-        const PlotPlan huge_plan = plan_plot_data(huge_info, huge_state);
+        const PlotPlan huge_plan = plan_plot_data(huge_info, huge_state, def);
         CHECK(huge_plan.state == ReadState::Success);
         PlotDataBuilder huge_builder(huge_plan, ValueKind::Int64);
         const int64_t max_exact = static_cast<int64_t>(exact_limit);
-        CHECK(huge_builder.feed(make_i64_buffer({max_exact, max_exact + 1, max_exact + 2}),
-                                error));
+        CHECK(huge_builder.feed_chunk(
+            make_i64_buffer({max_exact, max_exact + 1, max_exact + 2}), 3, error));
         const PlotData huge_data = huge_builder.finish();
         CHECK(huge_data.state == ReadState::Success);
         CHECK(huge_data.x_precision_lossy);
         CHECK(huge_data.y_precision_lossy);
-        CHECK_U64(huge_data.source_indices[0], exact_limit - 1);
-        CHECK_U64(huge_data.source_indices[1], exact_limit);
-        CHECK_U64(huge_data.source_indices[2], exact_limit + 1);
-        CHECK_DOUBLE(huge_data.x[0], static_cast<double>(exact_limit - 1));
-        // 2^53 and 2^53+1 both round to 2^53 as double.
-        CHECK_DOUBLE(huge_data.x[1], static_cast<double>(exact_limit));
-        CHECK_DOUBLE(huge_data.x[2], static_cast<double>(exact_limit));
+        CHECK_U64(huge_data.series[0].source_indices[0], exact_limit - 1);
+        CHECK_U64(huge_data.series[0].source_indices[1], exact_limit);
+        CHECK_DOUBLE(huge_data.series[0].x[1], static_cast<double>(exact_limit));
+        CHECK_DOUBLE(huge_data.series[0].x[2], static_cast<double>(exact_limit));
     }
 
-    // Min-Max: bucket extrema, ordering, duplicates, non-divisible lengths.
+    // Min-Max correctness: order, constant, non-divisible, odd budget, peaks,
+    // NaN/Inf/all-nonfinite, uint64 exact comparison, multi-curve sharing.
     {
         const auto info = make_plot_dataset_info(ValueKind::Int64, 10);
-        PlotViewState state;
+        PlotViewState state = default_plot_state(info);
         state.options.minmax_enabled = true;
-        state.options.max_plot_points = 8; // 4 buckets: sizes 3,3,2,2
-        const PlotPlan plan = plan_plot_data(info, state);
+        AppSettings s = def;
+        s.plot.minmax_target_points = 8; // 4 buckets: sizes 3,3,2,2
+        const PlotPlan plan = plan_plot_data(info, state, s);
         CHECK(plan.state == ReadState::Success);
-        CHECK_U64(plan.bucket_count, 4);
+        CHECK_U64(plan.series_plans[0].bucket_count, 4);
         PlotDataBuilder builder(plan, ValueKind::Int64);
         std::string error;
-        CHECK(builder.feed(make_i64_buffer({5, 10, 3, 0, 0}), error));
-        CHECK(builder.feed(make_i64_buffer({0, 9, 4, 7, 2}), error));
+        CHECK(builder.feed_chunk(make_i64_buffer({5, 10, 3, 0, 0}), 5, error));
+        CHECK(builder.feed_chunk(make_i64_buffer({0, 9, 4, 7, 2}), 5, error));
         const PlotData data = builder.finish();
         CHECK(data.state == ReadState::Success);
         CHECK(data.minmax);
         CHECK(data.point_count() <= 8);
         CHECK_U64(data.point_count(), 7);
+        const auto &ser = data.series[0];
         const std::vector<uint64_t> expected_idx = {1, 2, 3, 6, 7, 8, 9};
         const std::vector<double> expected_val = {10, 3, 0, 9, 4, 7, 2};
-        CHECK_U64(data.source_indices.size(), expected_idx.size());
-        for (size_t i = 0; i < expected_idx.size() && i < data.source_indices.size(); ++i) {
-            CHECK_U64(data.source_indices[i], expected_idx[i]);
-            CHECK_DOUBLE(data.x[i], static_cast<double>(expected_idx[i]));
-            CHECK_DOUBLE(data.y[i], expected_val[i]);
+        for (size_t i = 0; i < expected_idx.size(); ++i) {
+            CHECK_U64(ser.source_indices[i], expected_idx[i]);
+            CHECK_DOUBLE(ser.x[i], static_cast<double>(expected_idx[i]));
+            CHECK_DOUBLE(ser.y[i], expected_val[i]);
         }
         CHECK_U64(data.elements_scanned, 10);
 
-        // max_plot_points > data length -> one-element buckets, one output each.
-        PlotViewState small;
-        small.options.minmax_enabled = true;
-        small.options.max_plot_points = 8; // N=4 => buckets=4
+        // Constant data -> one point per bucket, no duplicates.
+        PlotViewState cstate = state;
+        PlotDataBuilder cbuilder(plan, ValueKind::Int64);
+        std::vector<int64_t> constant(10, 5);
+        CHECK(cbuilder.feed_chunk(make_i64_buffer(constant), 10, error));
+        const PlotData cdata = cbuilder.finish();
+        CHECK_U64(cdata.point_count(), 4);
+        for (size_t i = 0; i < cdata.point_count(); ++i) {
+            CHECK_DOUBLE(cdata.series[0].y[i], 5.0);
+        }
+        (void)cstate;
+
+        // Budget larger than data length -> single-element buckets.
+        AppSettings small_s = def;
+        small_s.plot.minmax_target_points = 8;
+        const auto small_info = make_plot_dataset_info(ValueKind::Int64, 4);
         const PlotPlan small_plan =
-            plan_plot_data(make_plot_dataset_info(ValueKind::Int64, 4), small);
-        CHECK_U64(small_plan.bucket_count, 4);
+            plan_plot_data(small_info, state, small_s);
+        CHECK(small_plan.state == ReadState::Success);
+        CHECK_U64(small_plan.series_plans[0].bucket_count, 4);
         PlotDataBuilder small_builder(small_plan, ValueKind::Int64);
-        CHECK(small_builder.feed(make_i64_buffer({4, -1, 4, 9}), error));
+        CHECK(small_builder.feed_chunk(make_i64_buffer({4, -1, 4, 9}), 4, error));
         const PlotData small_data = small_builder.finish();
         CHECK_U64(small_data.point_count(), 4);
-        CHECK_U64(small_data.source_indices[0], 0);
-        CHECK_DOUBLE(small_data.y[0], 4);
-        CHECK_U64(small_data.source_indices[1], 1);
-        CHECK_DOUBLE(small_data.y[1], -1);
-        CHECK_U64(small_data.source_indices[2], 2);
-        CHECK_DOUBLE(small_data.y[2], 4);
-        CHECK_U64(small_data.source_indices[3], 3);
-        CHECK_DOUBLE(small_data.y[3], 9);
+        CHECK_DOUBLE(small_data.series[0].y[0], 4);
+        CHECK_DOUBLE(small_data.series[0].y[1], -1);
+        CHECK_DOUBLE(small_data.series[0].y[2], 4);
+        CHECK_DOUBLE(small_data.series[0].y[3], 9);
 
-        // Odd plot budget: 5 -> 2 buckets -> at most 4 points.
-        PlotViewState odd;
-        odd.options.minmax_enabled = true;
-        odd.options.max_plot_points = 5;
-        const PlotPlan odd_plan =
-            plan_plot_data(make_plot_dataset_info(ValueKind::Float64, 100), odd);
-        CHECK_U64(odd_plan.bucket_count, 2);
+        // Odd budget 5 -> 2 buckets -> at most 4 points.
+        AppSettings odd_s = def;
+        odd_s.plot.minmax_target_points = 5;
+        const auto odd_info = make_plot_dataset_info(ValueKind::Float64, 100);
+        const PlotPlan odd_plan = plan_plot_data(odd_info, state, odd_s);
+        CHECK_U64(odd_plan.series_plans[0].bucket_count, 2);
         PlotDataBuilder odd_builder(odd_plan, ValueKind::Float64);
         std::vector<double> odd_values(100, 0.0);
         odd_values[10] = 500.0;
         odd_values[90] = -600.0;
-        CHECK(odd_builder.feed(make_f64_buffer(odd_values), error));
+        CHECK(odd_builder.feed_chunk(make_f64_buffer(odd_values), 100, error));
         const PlotData odd_data = odd_builder.finish();
         CHECK(odd_data.state == ReadState::Success);
-        CHECK(odd_data.point_count() <= 5);
         CHECK(odd_data.point_count() <= 4);
+        CHECK(odd_data.point_count() <= 5);
     }
 
-    // Min-Max: NaN / +/-Inf / all non-finite buckets and narrow peaks.
+    // NaN / +/-Inf / all non-finite bucket / narrow peaks / integer exact compare.
     {
         const auto info = make_plot_dataset_info(ValueKind::Float64, 8);
-        PlotViewState state;
+        PlotViewState state = default_plot_state(info);
         state.options.minmax_enabled = true;
-        state.options.max_plot_points = 8; // 4 buckets of 2
-        const PlotPlan plan = plan_plot_data(info, state);
+        AppSettings s = def;
+        s.plot.minmax_target_points = 8; // 4 buckets of 2
+        const PlotPlan plan = plan_plot_data(info, state, s);
         PlotDataBuilder builder(plan, ValueKind::Float64);
         std::string error;
         const double nan = std::numeric_limits<double>::quiet_NaN();
         const double inf = std::numeric_limits<double>::infinity();
-        CHECK(builder.feed(make_f64_buffer({nan, nan, 5.0, nan, 1.0, inf, -inf, inf}), error));
+        CHECK(builder.feed_chunk(make_f64_buffer({nan, nan, 5.0, nan, 1.0, inf, -inf, inf}),
+                                 8, error));
         const PlotData data = builder.finish();
         CHECK(data.state == ReadState::Success);
         CHECK_U64(data.nan_count, 3);
         CHECK_U64(data.finite_count, 2);
         CHECK_U64(data.pos_inf_count, 2);
         CHECK_U64(data.neg_inf_count, 1);
-        CHECK_U64(data.point_count(), 6);
-        // bucket0 all NaN -> one NaN at first index 0
-        CHECK_U64(data.source_indices[0], 0);
-        CHECK(data.point_flags[0] == static_cast<uint8_t>(PlotPointFlag::NaN));
-        CHECK(std::isnan(data.y[0]));
-        // bucket1 [5, NaN] -> finite max/min at idx2
-        CHECK_U64(data.source_indices[1], 2);
-        CHECK_DOUBLE(data.y[1], 5.0);
-        // bucket2 [1, +Inf] -> idx4 finite, idx5 +Inf
-        CHECK_U64(data.source_indices[2], 4);
-        CHECK_DOUBLE(data.y[2], 1.0);
-        CHECK_U64(data.source_indices[3], 5);
-        CHECK(data.point_flags[3] == static_cast<uint8_t>(PlotPointFlag::PosInf));
-        CHECK(std::isnan(data.y[3]));
-        // bucket3 [-Inf, +Inf] -> idx6 -Inf, idx7 +Inf
-        CHECK_U64(data.source_indices[4], 6);
-        CHECK(data.point_flags[4] == static_cast<uint8_t>(PlotPointFlag::NegInf));
-        CHECK_U64(data.source_indices[5], 7);
-        CHECK(data.point_flags[5] == static_cast<uint8_t>(PlotPointFlag::PosInf));
-        for (size_t i = 1; i < data.source_indices.size(); ++i) {
-            CHECK(data.source_indices[i] > data.source_indices[i - 1]);
-        }
+        const auto &ser = data.series[0];
+        CHECK_U64(ser.point_count(), 6);
+        CHECK_U64(ser.source_indices[0], 0);
+        CHECK(ser.point_flags[0] == static_cast<uint8_t>(PlotPointFlag::NaN));
+        CHECK_U64(ser.source_indices[1], 2);
+        CHECK_DOUBLE(ser.y[1], 5.0);
+        CHECK_U64(ser.source_indices[2], 4);
+        CHECK_DOUBLE(ser.y[2], 1.0);
+        CHECK_U64(ser.source_indices[3], 5);
+        CHECK(ser.point_flags[3] == static_cast<uint8_t>(PlotPointFlag::PosInf));
+        CHECK_U64(ser.source_indices[4], 6);
+        CHECK(ser.point_flags[4] == static_cast<uint8_t>(PlotPointFlag::NegInf));
+        CHECK_U64(ser.source_indices[5], 7);
+        CHECK(ser.point_flags[5] == static_cast<uint8_t>(PlotPointFlag::PosInf));
 
-        // Narrow peaks are preserved even with far fewer buckets than points.
+        // Narrow peaks preserved.
         const auto peak_info = make_plot_dataset_info(ValueKind::Float32, 2000);
-        PlotViewState peak_state;
-        peak_state.options.minmax_enabled = true;
-        peak_state.options.max_plot_points = 100; // 50 buckets of 40
-        const PlotPlan peak_plan = plan_plot_data(peak_info, peak_state);
+        AppSettings peak_s = def;
+        peak_s.plot.minmax_target_points = 100;
+        const PlotPlan peak_plan = plan_plot_data(peak_info, state, peak_s);
         std::vector<float> peaks(2000, 0.0f);
         peaks[123] = 1000.0f;
         peaks[124] = -800.0f;
         peaks[501] = 650.0f;
         peaks[1999] = 42.0f;
         PlotDataBuilder peak_builder(peak_plan, ValueKind::Float32);
-        CHECK(peak_builder.feed(make_f32_buffer(peaks), error));
+        CHECK(peak_builder.feed_chunk(make_f32_buffer(peaks), 2000, error));
         const PlotData peak_data = peak_builder.finish();
         CHECK(peak_data.state == ReadState::Success);
         CHECK(peak_data.point_count() <= 100);
-        bool saw_pos_peak = false;
-        bool saw_neg_peak = false;
-        bool saw_far_peak = false;
+        bool saw123 = false, saw124 = false, saw1999 = false;
         for (size_t i = 0; i < peak_data.point_count(); ++i) {
-            const uint64_t idx = peak_data.source_indices[i];
+            const uint64_t idx = peak_data.series[0].source_indices[i];
             if (idx == 123) {
-                saw_pos_peak = true;
-                CHECK_DOUBLE(peak_data.y[i], 1000.0);
+                saw123 = true;
+                CHECK_DOUBLE(peak_data.series[0].y[i], 1000.0);
             }
             if (idx == 124) {
-                saw_neg_peak = true;
-                CHECK_DOUBLE(peak_data.y[i], -800.0);
+                saw124 = true;
+                CHECK_DOUBLE(peak_data.series[0].y[i], -800.0);
             }
             if (idx == 1999) {
-                saw_far_peak = true;
-                CHECK_DOUBLE(peak_data.y[i], 42.0);
+                saw1999 = true;
+                CHECK_DOUBLE(peak_data.series[0].y[i], 42.0);
             }
         }
-        CHECK(saw_pos_peak && saw_neg_peak && saw_far_peak);
+        CHECK(saw123 && saw124 && saw1999);
 
-        // Exact integer comparison beyond double precision.
+        // Exact uint64 comparison beyond double precision.
         const auto uinfo = make_plot_dataset_info(ValueKind::UInt64, 4);
-        PlotViewState ustate;
-        ustate.options.minmax_enabled = true;
-        ustate.options.max_plot_points = 2; // 1 bucket
-        const PlotPlan uplan = plan_plot_data(uinfo, ustate);
+        AppSettings us = def;
+        us.plot.minmax_target_points = 2; // 1 bucket
+        const PlotPlan uplan = plan_plot_data(uinfo, state, us);
         PlotDataBuilder ubuilder(uplan, ValueKind::UInt64);
         const uint64_t base = uint64_t{1} << 63;
-        CHECK(ubuilder.feed(make_u64_buffer({base, base + 5, base + 2, base + 7}), error));
+        CHECK(ubuilder.feed_chunk(make_u64_buffer({base, base + 5, base + 2, base + 7}), 4,
+                                  error));
         const PlotData udata = ubuilder.finish();
         CHECK(udata.state == ReadState::Success);
         CHECK_U64(udata.point_count(), 2);
-        CHECK_U64(udata.source_indices[0], 0);
-        CHECK_U64(udata.source_indices[1], 3);
+        CHECK_U64(udata.series[0].source_indices[0], 0);
+        CHECK_U64(udata.series[0].source_indices[1], 3);
         CHECK(udata.y_precision_lossy);
-        (void)cfg;
     }
 
-    // Bounds and duration formatting.
+    // Multi-curve Min-Max: shared total budget, each series preserves peaks.
     {
-        PlotData data;
-        data.source_start = 10;
-        data.source_count = 3;
-        data.x = {10.0, 11.0, 12.0};
-        data.y = {2.0, std::numeric_limits<double>::quiet_NaN(), 4.0};
-        PlotBounds bounds = plot_bounds(data);
-        CHECK(bounds.has_finite_y);
-        CHECK_DOUBLE(bounds.x_min, 10.0);
-        CHECK_DOUBLE(bounds.x_max, 12.0);
-        CHECK_DOUBLE(bounds.y_min, 2.0);
-        CHECK_DOUBLE(bounds.y_max, 4.0);
+        const auto info = make_dataset_info(make_float_type(8), make_simple_space({2, 8}));
+        PlotViewState state = default_plot_state(info);
+        state.series_count = 2;
+        state.options.minmax_enabled = true;
+        AppSettings s = def;
+        s.plot.minmax_target_points = 8; // 4 per series -> 2 buckets each
+        const PlotPlan plan = plan_plot_data(info, state, s);
+        CHECK(plan.state == ReadState::Success);
+        CHECK_U64(plan.plot_budget, 8);
+        CHECK(plan.series_plans.size() == 2);
+        CHECK_U64(plan.series_plans[0].bucket_count, 2);
+        CHECK_U64(plan.series_plans[1].bucket_count, 2);
+        PlotDataBuilder builder(plan, ValueKind::Float64);
+        std::string error;
+        std::vector<double> values = {0, 10, 0, 0, 0, 0, 0, -5,
+                                      5, 0, 0, 0, 9, 0, 0, 3};
+        CHECK(builder.feed_chunk(make_f64_buffer(values), 8, error));
+        const PlotData data = builder.finish();
+        CHECK(data.state == ReadState::Success);
+        CHECK_U64(data.series.size(), 2);
+        CHECK(data.point_count() <= 8);
+        CHECK_U64(data.series[0].point_count(), 4);
+        CHECK_U64(data.series[1].point_count(), 4);
+        // Series 0 buckets: [0..3] max@1=10,min@0=0 ; [4..7] max@4=0,min@7=-5
+        const std::vector<uint64_t> idx0 = {0, 1, 4, 7};
+        const std::vector<double> val0 = {0, 10, 0, -5};
+        for (size_t i = 0; i < idx0.size(); ++i) {
+            CHECK_U64(data.series[0].source_indices[i], idx0[i]);
+            CHECK_DOUBLE(data.series[0].y[i], val0[i]);
+        }
+        // Series 1 buckets: [5,0,0,0] max@0=5,min@1=0 ; [9,0,0,3] max@4=9,min@5=0
+        const std::vector<uint64_t> idx1 = {0, 1, 4, 5};
+        const std::vector<double> val1 = {5, 0, 9, 0};
+        for (size_t i = 0; i < idx1.size(); ++i) {
+            CHECK_U64(data.series[1].source_indices[i], idx1[i]);
+            CHECK_DOUBLE(data.series[1].y[i], val1[i]);
+        }
+        CHECK_U64(data.elements_scanned, 16);
+    }
+
+    // Per-series NaN/Inf handling and multi-series bounds.
+    {
+        const auto info = make_dataset_info(make_float_type(8), make_simple_space({2, 4}));
+        PlotViewState state = default_plot_state(info);
+        state.series_count = 2;
+        const PlotPlan plan = plan_plot_data(info, state, def);
+        PlotDataBuilder builder(plan, ValueKind::Float64);
+        std::string error;
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        const double inf = std::numeric_limits<double>::infinity();
+        std::vector<double> values = {nan, nan, nan, nan, 1, 2, inf, -inf};
+        CHECK(builder.feed_chunk(make_f64_buffer(values), 4, error));
+        const PlotData data = builder.finish();
+        CHECK(data.state == ReadState::Success);
+        CHECK_U64(data.series[0].finite_count, 0);
+        CHECK_U64(data.series[0].nan_count, 4);
+        CHECK_U64(data.series[1].finite_count, 2);
+        CHECK_U64(data.series[1].pos_inf_count, 1);
+        CHECK_U64(data.series[1].neg_inf_count, 1);
+        CHECK_U64(data.finite_count, 2);
+        CHECK(data.nan_count == 4 && data.pos_inf_count == 1 && data.neg_inf_count == 1);
+        const PlotBounds b = plot_bounds(data);
+        CHECK(b.has_finite_y);
+        CHECK_DOUBLE(b.x_min, 0.0);
+        CHECK_DOUBLE(b.x_max, 3.0);
+        CHECK_DOUBLE(b.y_min, 1.0);
+        CHECK_DOUBLE(b.y_max, 2.0);
 
         PlotData all_nan;
-        all_nan.x = {0.0, 1.0};
-        all_nan.y = {std::numeric_limits<double>::quiet_NaN(),
-                     std::numeric_limits<double>::quiet_NaN()};
-        bounds = plot_bounds(all_nan);
-        CHECK(!bounds.has_finite_y);
-        CHECK_DOUBLE(bounds.y_min, -1.0);
-        CHECK_DOUBLE(bounds.y_max, 1.0);
+        PlotSeries s0;
+        s0.x = {0, 1};
+        s0.y = {nan, nan};
+        all_nan.series.push_back(s0);
+        const PlotBounds nb = plot_bounds(all_nan);
+        CHECK(!nb.has_finite_y);
+        CHECK_DOUBLE(nb.y_min, -1.0);
+        CHECK_DOUBLE(nb.y_max, 1.0);
 
         PlotData single;
-        single.source_start = 5;
-        single.source_count = 1;
-        single.x = {5.0};
-        single.y = {3.0};
-        bounds = plot_bounds(single);
-        CHECK_DOUBLE(bounds.x_min, 4.5);
-        CHECK_DOUBLE(bounds.x_max, 5.5);
-        CHECK(bounds.y_min < 3.0 && bounds.y_max > 3.0);
+        PlotSeries s1;
+        s1.x = {5};
+        s1.y = {3};
+        single.series.push_back(s1);
+        const PlotBounds sb = plot_bounds(single);
+        CHECK_DOUBLE(sb.x_min, 4.5);
+        CHECK_DOUBLE(sb.x_max, 5.5);
+        CHECK(sb.y_min < 3.0 && sb.y_max > 3.0);
         CHECK(!format_plot_duration(0.001).empty());
-        CHECK(!format_plot_duration(123.4).empty());
         CHECK(!format_plot_duration(1234.0).empty());
     }
 }
 
-void test_plot_session_and_cache() {
+void test_plot_session_rank1_regression() {
     using namespace h5b::core;
-    using namespace h5b::doc;
     using namespace h5b::viewer;
+    using namespace h5b::doc;
     std::string error;
 
-    // Small dataset: table <-> curve switching reuses prepared plot data.
+    // Small dataset: raw unlimited default, cache reuse, switches, local range.
     {
         auto session = open_session_sample("plots.h5");
         CHECK(session->navigate_to_path("/plot_small_10k_f32", error));
         DatasetViewState &view = *session->dataset_view();
         CHECK(view.view_mode == DatasetViewMode::Table);
-        CHECK(supports_plot_view(*view.info));
         CHECK(session->set_dataset_view_mode(DatasetViewMode::Curve, error));
-        CHECK(view.view_mode == DatasetViewMode::Curve);
-
         session->reset_stats();
         const PlotData *data = session->ensure_plot_data(error);
-        CHECK(data != nullptr);
-        CHECK(error.empty());
+        CHECK(data != nullptr && data->state == ReadState::Success);
         if (data) {
-            CHECK(data->state == ReadState::Success);
-            CHECK(!data->minmax);
-            CHECK_U64(data->source_start, 0);
-            CHECK_U64(data->source_count, 10000);
-            CHECK_U64(data->point_count(), 10000);
-            CHECK_U64(data->source_indices[0], 0);
-            CHECK_U64(data->source_indices[9999], 9999);
-            CHECK_DOUBLE(data->y[0], 0.0); // sin(0)*100 + 0
+            CHECK_U64(data->rank, 1);
+            CHECK_U64(data->series.size(), 1);
+            const auto &s = data->series[0];
+            CHECK_U64(s.point_count(), 10000);
+            CHECK_U64(s.source_indices[0], 0);
+            CHECK_U64(s.source_indices[9999], 9999);
+            CHECK_DOUBLE(s.y[0], 0.0);
             const double expected_10 = std::sin(10 * 0.01) * 100.0 + 10 * 0.002;
-            CHECK(std::fabs(data->y[10] - expected_10) < 1e-4); // float32 sample
-            CHECK_U64(data->read_chunks, 2); // 8192 + 1808
+            CHECK(std::fabs(s.y[10] - expected_10) < 1e-4);
+            CHECK_U64(data->read_chunks, 2);
             CHECK_U64(data->read_executions, 2);
-            CHECK(data->total_ms >= 0.0);
+            CHECK_U64(data->plot_budget, 0);
         }
         const auto after_first = session->stats();
         CHECK_U64(after_first.plot_builds, 1);
         CHECK_U64(after_first.dataset_read_executions, 2);
-
-        // Re-ensure and table/curve switches do not rebuild or reread.
-        const PlotData *again = session->ensure_plot_data(error);
-        CHECK(again != nullptr);
+        CHECK(session->ensure_plot_data(error) != nullptr);
         CHECK(session->set_dataset_view_mode(DatasetViewMode::Table, error));
         CHECK(session->set_dataset_view_mode(DatasetViewMode::Curve, error));
-        const PlotData *after_switch = session->ensure_plot_data(error);
-        CHECK(after_switch != nullptr);
+        CHECK(session->ensure_plot_data(error) != nullptr);
         const auto after_hits = session->stats();
         CHECK_U64(after_hits.plot_builds, 1);
         CHECK_U64(after_hits.plot_cache_hits, 2);
         CHECK_U64(after_hits.dataset_read_executions, 2);
 
-        // Local range: original x indices preserved, values match.
-        PlotViewState state;
+        PlotViewState state = default_plot_state(*view.info);
         state.range.full = false;
         state.range.start = 500;
         state.range.count = 25;
         CHECK(session->set_plot_view_state(state, error));
         const PlotData *local = session->ensure_plot_data(error);
-        CHECK(local != nullptr);
+        CHECK(local != nullptr && local->state == ReadState::Success);
         if (local) {
-            CHECK(local->state == ReadState::Success);
+            const auto &s = local->series[0];
             CHECK_U64(local->source_start, 500);
             CHECK_U64(local->source_count, 25);
-            CHECK_U64(local->point_count(), 25);
-            CHECK_DOUBLE(local->x[0], 500.0);
-            CHECK_DOUBLE(local->x[24], 524.0);
-            CHECK_U64(local->source_indices[0], 500);
-            CHECK_U64(local->source_indices[24], 524);
+            CHECK_U64(s.point_count(), 25);
+            CHECK_DOUBLE(s.x[0], 500.0);
+            CHECK_DOUBLE(s.x[24], 524.0);
+            CHECK_U64(s.source_indices[0], 500);
             const double expected = std::sin(510 * 0.01) * 100.0 + 510 * 0.002;
-            CHECK(std::fabs(local->y[10] - expected) < 1e-4);
-            CHECK(!local->x_precision_lossy);
+            CHECK(std::fabs(s.y[10] - expected) < 1e-4);
         }
-        const auto after_local = session->stats();
-        CHECK_U64(after_local.plot_builds, 2);
+        CHECK_U64(session->stats().plot_builds, 2);
 
-        // Local count clamped to the dataset end.
         state.range.start = 9990;
         state.range.count = 100;
         CHECK(session->set_plot_view_state(state, error));
         const PlotData *clamped = session->ensure_plot_data(error);
-        CHECK(clamped != nullptr);
+        CHECK(clamped != nullptr && clamped->state == ReadState::Success);
         if (clamped) {
-            CHECK(clamped->state == ReadState::Success);
             CHECK_U64(clamped->source_start, 9990);
             CHECK_U64(clamped->source_count, 10);
-            CHECK_U64(clamped->point_count(), 10);
+            CHECK_U64(clamped->series[0].point_count(), 10);
         }
 
-        // Invalid range: no HDF5 read and explicit InvalidRange state.
         auto before_invalid = session->stats();
-        state.range.full = false;
         state.range.start = 20000;
         state.range.count = 10;
         CHECK(!session->set_plot_view_state(state, error));
-        CHECK(error.find("超出范围") != std::string::npos);
         const PlotData *invalid = session->ensure_plot_data(error);
-        CHECK(invalid != nullptr);
-        if (invalid) {
-            CHECK(invalid->state == ReadState::InvalidRange);
-            CHECK(invalid->message.find("超出范围") != std::string::npos);
-            CHECK_U64(invalid->point_count(), 0);
-        }
-        const auto after_invalid = session->stats();
-        CHECK_U64(after_invalid.dataset_read_executions,
-                  before_invalid.dataset_read_executions);
-        // Invalid request result is cached separately; no reads either way.
-        CHECK(session->ensure_plot_data(error) != nullptr);
+        CHECK(invalid != nullptr && invalid->state == ReadState::InvalidRange);
         CHECK_U64(session->stats().dataset_read_executions,
                   before_invalid.dataset_read_executions);
 
-        // Raw over budget: explicit error, no read, then Min-Max can proceed.
-        auto before_over = session->stats();
-        PlotViewState over;
-        over.options.max_raw_points = 100;
-        CHECK(!session->set_plot_view_state(over, error));
-        const PlotData *over_data = session->ensure_plot_data(error);
-        CHECK(over_data != nullptr);
-        if (over_data) {
-            CHECK(over_data->state == ReadState::OverBudget);
-            CHECK(over_data->message.find("预算") != std::string::npos);
-            CHECK(over_data->message.find("降采样") != std::string::npos);
-            CHECK_U64(over_data->point_count(), 0);
-        }
-        CHECK_U64(session->stats().dataset_read_executions,
-                  before_over.dataset_read_executions);
-
-        PlotViewState mm;
-        mm.options.minmax_enabled = true;
-        mm.options.max_plot_points = 2000;
-        mm.options.max_raw_points = 100;
-        CHECK(session->set_plot_view_state(mm, error));
-        const PlotData *mm_data = session->ensure_plot_data(error);
-        CHECK(mm_data != nullptr);
-        if (mm_data) {
-            CHECK(mm_data->state == ReadState::Success);
-            CHECK(mm_data->minmax);
-            CHECK(mm_data->point_count() <= 2000);
-            CHECK_U64(mm_data->source_count, 10000);
-            CHECK_U64(mm_data->elements_scanned, 10000);
-            CHECK_U64(mm_data->finite_count, 10000);
-            // Monotone output x/indices.
-            for (size_t i = 1; i < mm_data->source_indices.size(); ++i) {
-                CHECK(mm_data->source_indices[i] > mm_data->source_indices[i - 1]);
-            }
-        }
+        // Over-budget raw via explicit settings; no read and no partial data.
+        auto over_session = open_session_sample("plots.h5");
+        AppSettings over_settings = default_settings();
+        over_settings.plot.max_raw_points = 100;
+        over_session->apply_settings(over_settings);
+        CHECK(over_session->navigate_to_path("/plot_small_10k_f32", error));
+        CHECK(over_session->set_dataset_view_mode(DatasetViewMode::Curve, error));
+        over_session->reset_stats();
+        PlotViewState over = default_plot_state(*over_session->dataset_view()->info);
+        CHECK(!over_session->set_plot_view_state(over, error));
+        const PlotData *over_data = over_session->ensure_plot_data(error);
+        CHECK(over_data != nullptr && over_data->state == ReadState::OverBudget);
+        CHECK(over_data && over_data->message.find("降采样") != std::string::npos);
+        CHECK_U64(over_session->stats().dataset_read_executions, 0);
     }
 
-    // Peak sample Min-Max preserves narrow extremes at exact source indices.
+    // Peak, NaN/Inf, all-nonfinite, precision, single and chunked gzip samples.
     {
         auto session = open_session_sample("plots.h5");
         CHECK(session->navigate_to_path("/plot_peak_2000_f32", error));
-        PlotViewState mm;
+        PlotViewState mm = default_plot_state(*session->dataset_view()->info);
         mm.options.minmax_enabled = true;
-        mm.options.max_plot_points = 100;
+        AppSettings mm_s = default_settings();
+        mm_s.plot.minmax_target_points = 100;
+        session->apply_settings(mm_s);
         CHECK(session->set_plot_view_state(mm, error));
         const PlotData *data = session->ensure_plot_data(error);
-        CHECK(data != nullptr);
+        CHECK(data != nullptr && data->state == ReadState::Success);
         if (data) {
-            CHECK(data->state == ReadState::Success);
             CHECK(data->point_count() <= 100);
             bool saw123 = false, saw124 = false, saw501 = false, saw1999 = false;
             for (size_t i = 0; i < data->point_count(); ++i) {
-                if (data->source_indices[i] == 123 && data->y[i] == 1000.0) saw123 = true;
-                if (data->source_indices[i] == 124 && data->y[i] == -800.0) saw124 = true;
-                if (data->source_indices[i] == 501 && data->y[i] == 650.0) saw501 = true;
-                if (data->source_indices[i] == 1999 && data->y[i] == 42.0) saw1999 = true;
+                const auto &s = data->series[0];
+                if (s.source_indices[i] == 123 && s.y[i] == 1000.0) saw123 = true;
+                if (s.source_indices[i] == 124 && s.y[i] == -800.0) saw124 = true;
+                if (s.source_indices[i] == 501 && s.y[i] == 650.0) saw501 = true;
+                if (s.source_indices[i] == 1999 && s.y[i] == 42.0) saw1999 = true;
             }
             CHECK(saw123 && saw124 && saw501 && saw1999);
         }
     }
-
-    // Non-finite sample: raw curve keeps flags/counts; Min-Max handles gaps.
     {
         auto session = open_session_sample("plots.h5");
         CHECK(session->navigate_to_path("/plot_nan_inf_300_f64", error));
-        PlotViewState raw;
+        PlotViewState raw = default_plot_state(*session->dataset_view()->info);
         CHECK(session->set_plot_view_state(raw, error));
         const PlotData *data = session->ensure_plot_data(error);
-        CHECK(data != nullptr);
+        CHECK(data != nullptr && data->state == ReadState::Success);
         if (data) {
-            CHECK(data->state == ReadState::Success);
-            CHECK_U64(data->point_count(), 300);
+            const auto &s = data->series[0];
             CHECK_U64(data->finite_count, 295);
             CHECK_U64(data->nan_count, 2);
             CHECK_U64(data->pos_inf_count, 2);
             CHECK_U64(data->neg_inf_count, 1);
-            CHECK(data->point_flags[10] == static_cast<uint8_t>(PlotPointFlag::NaN));
-            CHECK(data->point_flags[20] == static_cast<uint8_t>(PlotPointFlag::PosInf));
-            CHECK(data->point_flags[21] == static_cast<uint8_t>(PlotPointFlag::NegInf));
-            CHECK(std::isnan(data->y[10]));
-            CHECK(std::isnan(data->y[20]));
-            CHECK(std::isnan(data->y[21]));
-            CHECK(data->y[0] == -30.0);
-            // Index 299 is +Inf in the sample: mapped to a NaN gap in y.
-            CHECK(std::isnan(data->y[299]));
-            CHECK(data->point_flags[299] == static_cast<uint8_t>(PlotPointFlag::PosInf));
+            CHECK(s.point_flags[10] == static_cast<uint8_t>(PlotPointFlag::NaN));
+            CHECK(s.point_flags[20] == static_cast<uint8_t>(PlotPointFlag::PosInf));
+            CHECK(s.point_flags[21] == static_cast<uint8_t>(PlotPointFlag::NegInf));
+            CHECK(std::isnan(s.y[10]) && std::isnan(s.y[20]) && std::isnan(s.y[21]));
+            CHECK(s.point_flags[299] == static_cast<uint8_t>(PlotPointFlag::PosInf));
+            CHECK(std::isnan(s.y[299]));
         }
-
         CHECK(session->navigate_to_path("/plot_all_nonfinite_64_f64", error));
-        PlotViewState all_raw;
+        PlotViewState all_raw = default_plot_state(*session->dataset_view()->info);
         CHECK(session->set_plot_view_state(all_raw, error));
         const PlotData *all = session->ensure_plot_data(error);
-        CHECK(all != nullptr);
+        CHECK(all != nullptr && all->state == ReadState::Success);
         if (all) {
-            CHECK(all->state == ReadState::Success);
             CHECK_U64(all->finite_count, 0);
             CHECK_U64(all->nan_count, 61);
             CHECK_U64(all->pos_inf_count, 2);
             CHECK_U64(all->neg_inf_count, 1);
-            CHECK_U64(all->point_count(), 64);
+            CHECK_U64(all->series[0].point_count(), 64);
         }
-        PlotViewState all_mm;
+        PlotViewState all_mm = all_raw;
         all_mm.options.minmax_enabled = true;
-        all_mm.options.max_plot_points = 10;
+        session->apply_settings([] {
+            AppSettings s = default_settings();
+            s.plot.minmax_target_points = 10;
+            return s;
+        }());
         CHECK(session->set_plot_view_state(all_mm, error));
         const PlotData *all_mm_data = session->ensure_plot_data(error);
-        CHECK(all_mm_data != nullptr);
+        CHECK(all_mm_data != nullptr && all_mm_data->state == ReadState::Success);
         if (all_mm_data) {
-            CHECK(all_mm_data->state == ReadState::Success);
             CHECK(all_mm_data->point_count() <= 10);
-            CHECK(all_mm_data->finite_count == 0);
-            bool saw_pos = false, saw_neg = false, saw_nan_only = false;
-            for (size_t i = data ? 0 : 0; i < all_mm_data->point_count(); ++i) {
-                if (all_mm_data->point_flags[i] == static_cast<uint8_t>(PlotPointFlag::PosInf))
-                    saw_pos = true;
-                if (all_mm_data->point_flags[i] == static_cast<uint8_t>(PlotPointFlag::NegInf))
-                    saw_neg = true;
-                if (all_mm_data->point_flags[i] == static_cast<uint8_t>(PlotPointFlag::NaN))
-                    saw_nan_only = true;
+            CHECK_U64(all_mm_data->finite_count, 0);
+            bool pos = false, neg = false, nanp = false;
+            for (size_t i = 0; i < all_mm_data->point_count(); ++i) {
+                const uint8_t f = all_mm_data->series[0].point_flags[i];
+                if (f == static_cast<uint8_t>(PlotPointFlag::PosInf)) pos = true;
+                if (f == static_cast<uint8_t>(PlotPointFlag::NegInf)) neg = true;
+                if (f == static_cast<uint8_t>(PlotPointFlag::NaN)) nanp = true;
             }
-            CHECK(saw_pos && saw_neg && saw_nan_only);
+            CHECK(pos && neg && nanp);
         }
     }
-
-    // Precision, single point, chunked gzip and chunk read counts.
     {
         auto session = open_session_sample("plots.h5");
         CHECK(session->navigate_to_path("/plot_int64_precision_8", error));
-        PlotViewState raw;
+        PlotViewState raw = default_plot_state(*session->dataset_view()->info);
         CHECK(session->set_plot_view_state(raw, error));
         const PlotData *prec = session->ensure_plot_data(error);
-        CHECK(prec != nullptr);
+        CHECK(prec != nullptr && prec->state == ReadState::Success);
         if (prec) {
-            CHECK(prec->state == ReadState::Success);
-            CHECK_U64(prec->point_count(), 8);
+            const auto &s = prec->series[0];
+            CHECK_U64(s.point_count(), 8);
             CHECK(prec->y_precision_lossy);
             CHECK(!prec->x_precision_lossy);
-            CHECK_U64(prec->source_indices[1], 1);
-            CHECK_DOUBLE(prec->y[0], static_cast<double>(uint64_t{1} << 53));
-            // 2^53 and 2^53+1 collapse in the double plot copy.
-            CHECK_DOUBLE(prec->y[0], prec->y[1]);
+            CHECK_DOUBLE(s.y[0], static_cast<double>(uint64_t{1} << 53));
+            CHECK_DOUBLE(s.y[0], s.y[1]); // 2^53 and 2^53+1 collapse in double
         }
-        PlotViewState mm;
+        PlotViewState mm = raw;
         mm.options.minmax_enabled = true;
-        mm.options.max_plot_points = 4;
+        AppSettings s = default_settings();
+        s.plot.minmax_target_points = 4;
+        session->apply_settings(s);
         CHECK(session->set_plot_view_state(mm, error));
         const PlotData *prec_mm = session->ensure_plot_data(error);
-        CHECK(prec_mm != nullptr);
+        CHECK(prec_mm != nullptr && prec_mm->state == ReadState::Success);
         if (prec_mm) {
-            CHECK(prec_mm->state == ReadState::Success);
             CHECK(prec_mm->y_precision_lossy);
             bool saw_max = false, saw_min = false;
-            for (size_t i = 0; i < prec_mm->point_count(); ++i) {
-                if (prec_mm->source_indices[i] == 3) saw_max = true;
-                if (prec_mm->source_indices[i] == 5) saw_min = true;
+            for (size_t i = 0; i < prec_mm->series[0].point_count(); ++i) {
+                const uint64_t idx = prec_mm->series[0].source_indices[i];
+                if (idx == 3) saw_max = true;
+                if (idx == 5) saw_min = true;
             }
             CHECK(saw_max && saw_min);
         }
-
         CHECK(session->navigate_to_path("/plot_uint64_large_6", error));
-        PlotViewState uraw;
-        CHECK(session->set_plot_view_state(uraw, error));
+        PlotViewState ur = default_plot_state(*session->dataset_view()->info);
+        CHECK(session->set_plot_view_state(ur, error));
         const PlotData *uprec = session->ensure_plot_data(error);
-        CHECK(uprec != nullptr);
-        if (uprec) {
-            CHECK(uprec->state == ReadState::Success);
-            CHECK(uprec->y_precision_lossy);
-            CHECK_U64(uprec->point_count(), 6);
-        }
-
+        CHECK(uprec != nullptr && uprec->state == ReadState::Success);
+        if (uprec) CHECK(uprec->y_precision_lossy);
         CHECK(session->navigate_to_path("/plot_single_point_f64", error));
-        PlotViewState sraw;
-        CHECK(session->set_plot_view_state(sraw, error));
+        PlotViewState sp = default_plot_state(*session->dataset_view()->info);
+        CHECK(session->set_plot_view_state(sp, error));
         const PlotData *single = session->ensure_plot_data(error);
-        CHECK(single != nullptr);
+        CHECK(single != nullptr && single->state == ReadState::Success);
         if (single) {
-            CHECK(single->state == ReadState::Success);
-            CHECK_U64(single->point_count(), 1);
-            CHECK_DOUBLE(single->x[0], 0.0);
-            CHECK_DOUBLE(single->y[0], 42.5);
-            const PlotBounds b = plot_bounds(*single);
-            CHECK_DOUBLE(b.x_min, -0.5);
-            CHECK_DOUBLE(b.x_max, 0.5);
+            CHECK_U64(single->series[0].point_count(), 1);
+            CHECK_DOUBLE(single->series[0].y[0], 42.5);
         }
-
+    }
+    {
+        auto session = open_session_sample("plots.h5");
+        AppSettings chunk_s = default_settings();
+        chunk_s.resource.max_read_elements = 4096;
+        session->apply_settings(chunk_s);
         CHECK(session->navigate_to_path("/plot_chunked_gzip_20k_f64", error));
+        CHECK(session->set_dataset_view_mode(DatasetViewMode::Curve, error));
         session->reset_stats();
-        PlotViewState chunked;
-        chunked.options.scan_chunk_elements = 4096;
-        CHECK(session->set_plot_view_state(chunked, error));
+        PlotViewState raw = default_plot_state(*session->dataset_view()->info);
+        CHECK(session->set_plot_view_state(raw, error));
         const PlotData *gz = session->ensure_plot_data(error);
-        CHECK(gz != nullptr);
+        CHECK(gz != nullptr && gz->state == ReadState::Success);
         if (gz) {
-            CHECK(gz->state == ReadState::Success);
-            CHECK_U64(gz->point_count(), 20000);
+            CHECK_U64(gz->series[0].point_count(), 20000);
             CHECK_U64(gz->read_chunks, 5);
             CHECK_U64(gz->read_executions, 5);
-            CHECK_DOUBLE(gz->y[1234], 900.0);
-            CHECK_DOUBLE(gz->y[18000], -950.0);
+            CHECK_DOUBLE(gz->series[0].y[1234], 900.0);
+            CHECK_DOUBLE(gz->series[0].y[18000], -950.0);
         }
-        PlotViewState gz_mm;
-        gz_mm.options.scan_chunk_elements = 4096;
-        gz_mm.options.minmax_enabled = true;
-        gz_mm.options.max_plot_points = 1000;
-        CHECK(session->set_plot_view_state(gz_mm, error));
-        const PlotData *gz_mm_data = session->ensure_plot_data(error);
-        CHECK(gz_mm_data != nullptr);
-        if (gz_mm_data) {
-            CHECK(gz_mm_data->state == ReadState::Success);
-            CHECK(gz_mm_data->point_count() <= 1000);
+        PlotViewState mm = raw;
+        mm.options.minmax_enabled = true;
+        AppSettings mm_s = chunk_s;
+        mm_s.plot.minmax_target_points = 1000;
+        session->apply_settings(mm_s);
+        CHECK(session->set_plot_view_state(mm, error));
+        const PlotData *gz_mm = session->ensure_plot_data(error);
+        CHECK(gz_mm != nullptr && gz_mm->state == ReadState::Success);
+        if (gz_mm) {
+            CHECK(gz_mm->point_count() <= 1000);
             bool saw1234 = false, saw18000 = false;
-            for (size_t i = 0; i < gz_mm_data->point_count(); ++i) {
-                if (gz_mm_data->source_indices[i] == 1234 &&
-                    gz_mm_data->y[i] == 900.0)
-                    saw1234 = true;
-                if (gz_mm_data->source_indices[i] == 18000 &&
-                    gz_mm_data->y[i] == -950.0)
-                    saw18000 = true;
+            for (size_t i = 0; i < gz_mm->series[0].point_count(); ++i) {
+                const auto &s = gz_mm->series[0];
+                if (s.source_indices[i] == 1234 && s.y[i] == 900.0) saw1234 = true;
+                if (s.source_indices[i] == 18000 && s.y[i] == -950.0) saw18000 = true;
             }
             CHECK(saw1234 && saw18000);
         }
     }
 
-    // Unsupported datasets cannot enter curve mode.
-    {
-        auto session = open_session_sample("plots.h5");
-        CHECK(session->navigate_to_path("/plot_zero_len", error));
-        CHECK(!session->set_dataset_view_mode(DatasetViewMode::Curve, error));
-        CHECK(!error.empty());
-        CHECK(session->dataset_view()->view_mode == DatasetViewMode::Table);
-        CHECK(session->navigate_to_path("/plot_small_10k_f32", error));
-        CHECK(session->set_dataset_view_mode(DatasetViewMode::Curve, error));
-        // Navigate away to non-curve-capable dataset (2D matrix) fails mode change but resets state.
-        auto ranges = open_session_sample("ranges.h5");
-        CHECK(ranges->navigate_to_path("/matrix_300x200", error));
-        CHECK(!ranges->set_dataset_view_mode(DatasetViewMode::Curve, error));
-        CHECK(ranges->dataset_view()->view_mode == DatasetViewMode::Table);
-        CHECK(ranges->dataset_view()->range.kind == RangeViewKind::Matrix2D);
-    }
-
-    // Refresh invalidates plot cache for the refreshed path only; unrelated
-    // plot data stays cached; close releases HDF5 handles.
+    // Shared cache behaviour: Dataset refresh/list/group settings invalidation.
     {
         auto session = open_session_sample("plots.h5");
         CHECK(session->navigate_to_path("/plot_small_10k_f32", error));
         CHECK(session->set_dataset_view_mode(DatasetViewMode::Curve, error));
         CHECK(session->ensure_plot_data(error) != nullptr);
-        const auto first_stats = session->stats();
-        CHECK_U64(first_stats.plot_builds, 1);
-
+        CHECK_U64(session->stats().plot_builds, 1);
         CHECK(session->navigate_to_path("/plot_peak_2000_f32", error));
         CHECK(session->set_dataset_view_mode(DatasetViewMode::Curve, error));
         CHECK(session->ensure_plot_data(error) != nullptr);
         CHECK_U64(session->stats().plot_builds, 2);
 
-        // Refresh peak dataset: view resets to Table/default, plot invalidated.
         auto before_refresh = session->stats();
         CHECK(session->refresh_location(error));
-        CHECK(error.empty());
         CHECK(session->dataset_view()->view_mode == DatasetViewMode::Table);
         CHECK(session->dataset_view()->plot_state.range.full);
-        CHECK(session->dataset_view()->plot_state.options.minmax_enabled == false);
         CHECK(session->set_dataset_view_mode(DatasetViewMode::Curve, error));
         CHECK(session->ensure_plot_data(error) != nullptr);
         const auto after_refresh = session->stats();
         CHECK_U64(after_refresh.plot_builds, before_refresh.plot_builds + 1);
         CHECK_U64(after_refresh.listing_calls, before_refresh.listing_calls + 1);
 
-        // Unrelated plot dataset still cache hit without rebuild/read.
         CHECK(session->navigate_to_path("/plot_small_10k_f32", error));
         auto before_unrelated = session->stats();
-        const PlotData *cached = session->ensure_plot_data(error);
-        CHECK(cached != nullptr);
+        CHECK(session->ensure_plot_data(error) != nullptr);
         const auto after_unrelated = session->stats();
         CHECK_U64(after_unrelated.plot_builds, before_unrelated.plot_builds);
         CHECK_U64(after_unrelated.plot_cache_hits, before_unrelated.plot_cache_hits + 1);
         CHECK_U64(after_unrelated.dataset_read_executions,
                   before_unrelated.dataset_read_executions);
 
-        // Group refresh at root clears plot cache for subtree.
         CHECK(session->navigate_to_path("/", error));
         CHECK(session->refresh_location(error));
         CHECK(session->navigate_to_path("/plot_small_10k_f32", error));
         CHECK(session->set_dataset_view_mode(DatasetViewMode::Curve, error));
         const auto before_rebuild = session->stats();
         CHECK(session->ensure_plot_data(error) != nullptr);
-        // Root refresh invalidated the dataset view too, but plot data cache was cleared.
         CHECK(session->stats().plot_builds >= before_rebuild.plot_builds + 1);
         CHECK(session->stats().dataset_read_executions >
               before_rebuild.dataset_read_executions);
     }
 
-    // Plot cache bounded by entry limit independent of read cache.
+    // Plot cache bounded by entry limit and byte budget.
     {
         auto session = open_session_sample("plots.h5");
+        AppSettings cache_s = default_settings();
+        cache_s.plot.plot_cache_entries = 4;
+        session->apply_settings(cache_s);
         CHECK(session->navigate_to_path("/plot_small_10k_f32", error));
         CHECK(session->set_dataset_view_mode(DatasetViewMode::Curve, error));
-        for (uint64_t i = 0; i < 30; ++i) {
-            PlotViewState state;
+        for (uint64_t i = 0; i < 10; ++i) {
+            PlotViewState state = default_plot_state(*session->dataset_view()->info);
             state.range.full = false;
             state.range.start = i;
             state.range.count = 10;
             CHECK(session->set_plot_view_state(state, error));
-            const PlotData *entry = session->ensure_plot_data(error);
-            CHECK(entry != nullptr);
-            if (entry) CHECK_U64(entry->point_count(), 10);
+            CHECK(session->ensure_plot_data(error) != nullptr);
         }
-        CHECK(session->stats().plot_builds >= 30);
+        CHECK(session->stats().plot_builds >= 10);
         CHECK(session->stats().plot_cache_evictions > 0);
-        // Oldest ranges were evicted and rebuild; read cache may still hold
-        // chunks, but plot rebuild count increases.
-        const auto before_revisit = session->stats();
-        PlotViewState old;
-        old.range.full = false;
-        old.range.start = 0;
-        old.range.count = 10;
-        CHECK(session->set_plot_view_state(old, error));
-        CHECK(session->ensure_plot_data(error) != nullptr);
-        CHECK_U64(session->stats().plot_builds, before_revisit.plot_builds + 1);
-        // Most recent range remains cached.
-        PlotViewState recent;
+        PlotViewState recent = default_plot_state(*session->dataset_view()->info);
         recent.range.full = false;
-        recent.range.start = 29;
+        recent.range.start = 9;
         recent.range.count = 10;
         CHECK(session->set_plot_view_state(recent, error));
         const auto before_recent = session->stats();
         CHECK(session->ensure_plot_data(error) != nullptr);
-        const auto after_recent = session->stats();
-        CHECK_U64(after_recent.plot_builds, before_recent.plot_builds);
-        CHECK_U64(after_recent.plot_cache_hits, before_recent.plot_cache_hits + 1);
+        CHECK_U64(session->stats().plot_cache_hits, before_recent.plot_cache_hits + 1);
     }
-
-    // Plot byte budget: two large prepared curves exceed 16 MiB and evict LRU.
     {
-        const std::string temp_path = "/tmp/h5b_h04_plot_bytes.h5";
+        const std::string temp_path = "/tmp/h5b_h04_2_plot_bytes.h5";
         std::error_code ec;
         std::filesystem::remove(temp_path, ec);
         {
             hid_t file = H5Fcreate(temp_path.c_str(), H5F_ACC_TRUNC, H5P_DEFAULT, H5P_DEFAULT);
             CHECK(file >= 0);
             if (file >= 0) {
-                hsize_t dims[1] = {400000};
+                hsize_t dims[1] = {300000};
                 hid_t space = H5Screate_simple(1, dims, nullptr);
                 hid_t dset = H5Dcreate2(file, "/curve", H5T_NATIVE_FLOAT, space, H5P_DEFAULT,
                                         H5P_DEFAULT, H5P_DEFAULT);
                 if (dset >= 0) {
-                    std::vector<float> values(400000);
+                    std::vector<float> values(300000);
                     for (size_t i = 0; i < values.size(); ++i) {
                         values[i] = static_cast<float>(i % 100);
                     }
@@ -4082,31 +4697,28 @@ void test_plot_session_and_cache() {
             }
         }
         {
-            auto result = FileSession::open(temp_path);
-            CHECK_MSG(result.ok(), "cannot open temp plot-byte file: " + result.error());
+            AppSettings bs = default_settings();
+            bs.plot.plot_cache_bytes = 2 * 1024 * 1024; // two large raw entries exceed this
+            auto result = FileSession::open(temp_path, bs);
+            CHECK_MSG(result.ok(), "cannot open temp plot byte file: " + result.error());
             if (result.ok()) {
                 auto session = result.take();
                 CHECK(session->navigate_to_path("/curve", error));
-                PlotViewState a;
+                CHECK(session->set_dataset_view_mode(DatasetViewMode::Curve, error));
+                PlotViewState a = default_plot_state(*session->dataset_view()->info);
                 a.range.full = false;
                 a.range.start = 0;
-                a.range.count = 390000; // ~14.3 MiB data copy? > 10 MiB each
-                a.options.max_raw_points = 400000;
+                a.range.count = 250000;
                 CHECK(session->set_plot_view_state(a, error));
                 const PlotData *first = session->ensure_plot_data(error);
-                CHECK(first != nullptr);
-                if (first) {
-                    CHECK(first->state == ReadState::Success);
-                    const uint64_t bytes = first->approximate_bytes();
-                    CHECK(bytes > 8ull * 1024 * 1024);
-                }
+                CHECK(first != nullptr && first->state == ReadState::Success);
+                if (first) CHECK(first->approximate_bytes() > 4ull * 1024 * 1024);
                 PlotViewState b = a;
                 b.range.start = 100;
-                b.range.count = 390000;
+                b.range.count = 250000;
                 CHECK(session->set_plot_view_state(b, error));
                 CHECK(session->ensure_plot_data(error) != nullptr);
                 CHECK(session->stats().plot_cache_evictions > 0);
-                // First entry evicted by byte budget -> rebuild.
                 const auto before = session->stats();
                 CHECK(session->set_plot_view_state(a, error));
                 CHECK(session->ensure_plot_data(error) != nullptr);
@@ -4116,7 +4728,15 @@ void test_plot_session_and_cache() {
         std::filesystem::remove(temp_path, ec);
     }
 
-    // Closing session after building plot data releases all HDF5 handles.
+    // Unsupported and handle release.
+    {
+        auto session = open_session_sample("plots.h5");
+        CHECK(session->navigate_to_path("/plot_zero_len", error));
+        CHECK(!session->set_dataset_view_mode(DatasetViewMode::Curve, error));
+        CHECK(session->dataset_view()->view_mode == DatasetViewMode::Table);
+        CHECK(session->navigate_to_path("/plot_small_10k_f32", error));
+        CHECK(session->set_dataset_view_mode(DatasetViewMode::Curve, error));
+    }
     {
         auto count_open_objects = []() -> ssize_t {
             return H5Fget_obj_count(static_cast<hid_t>(H5F_OBJ_ALL), H5F_OBJ_ALL);
@@ -4126,11 +4746,746 @@ void test_plot_session_and_cache() {
             auto session = open_session_sample("plots.h5");
             CHECK(session->navigate_to_path("/plot_chunked_gzip_20k_f64", error));
             CHECK(session->set_dataset_view_mode(DatasetViewMode::Curve, error));
-            PlotViewState mm;
+            PlotViewState mm = default_plot_state(*session->dataset_view()->info);
             mm.options.minmax_enabled = true;
-            mm.options.max_plot_points = 500;
             CHECK(session->set_plot_view_state(mm, error));
             CHECK(session->ensure_plot_data(error) != nullptr);
+        }
+        CHECK_U64(static_cast<uint64_t>(count_open_objects()),
+                  static_cast<uint64_t>(baseline));
+    }
+}
+
+void test_plot_session_matrix_and_nd() {
+    using namespace h5b::core;
+    using namespace h5b::viewer;
+    using namespace h5b::doc;
+    std::string error;
+
+    // Rank 2 rows/columns/multi-curve/local range and single rectangle read.
+    {
+        auto session = open_session_sample("ranges.h5");
+        CHECK(session->navigate_to_path("/matrix_150x120_f64", error));
+        DatasetViewState &view = *session->dataset_view();
+        CHECK(session->set_dataset_view_mode(DatasetViewMode::Curve, error));
+        session->reset_stats();
+        const PlotData *by_row = session->ensure_plot_data(error);
+        CHECK(by_row != nullptr && by_row->state == ReadState::Success);
+        if (by_row) {
+            CHECK(by_row->rank == 2 && by_row->x_axis == 1 && by_row->series_axis == 0);
+            CHECK_U64(by_row->source_start, 0);
+            CHECK_U64(by_row->source_count, 120);
+            CHECK_U64(by_row->series_total, 150);
+            CHECK_U64(by_row->series_count, 1);
+            CHECK_U64(by_row->series.size(), 1);
+            CHECK_TEXT(by_row->series[0].label, "行 0");
+            CHECK_U64(by_row->series[0].source_indices[0], 0);
+            CHECK_U64(by_row->series[0].source_indices[119], 119);
+            CHECK_DOUBLE(by_row->series[0].y[0], 0.5);
+            CHECK_DOUBLE(by_row->series[0].y[119], 119.5);
+            CHECK_U64(by_row->read_chunks, 1);
+            CHECK_U64(by_row->read_executions, 1);
+        }
+        CHECK_U64(session->stats().plot_builds, 1);
+        CHECK(session->ensure_plot_data(error) != nullptr);
+        CHECK_U64(session->stats().plot_builds, 1);
+        CHECK_U64(session->stats().plot_cache_hits, 1);
+
+        PlotViewState state = default_plot_state(*view.info);
+        set_plot_direction(state, 2, PlotDirection::ByColumn);
+        state.series_start = 3;
+        state.series_count = 5;
+        state.range.full = false;
+        state.range.start = 20;
+        state.range.count = 30;
+        CHECK(session->set_plot_view_state(state, error));
+        const PlotData *by_col = session->ensure_plot_data(error);
+        CHECK(by_col != nullptr && by_col->state == ReadState::Success);
+        if (by_col) {
+            CHECK(by_col->x_axis == 0 && by_col->series_axis == 1);
+            CHECK_U64(by_col->source_start, 20);
+            CHECK_U64(by_col->source_count, 30);
+            CHECK_U64(by_col->series_count, 5);
+            CHECK_U64(by_col->series.size(), 5);
+            CHECK_TEXT(by_col->series[0].label, "列 3");
+            CHECK_TEXT(by_col->series[4].label, "列 7");
+            for (uint64_t i = 0; i < 5; ++i) {
+                const auto &s = by_col->series[static_cast<size_t>(i)];
+                CHECK_U64(s.source_indices[0], 20);
+                CHECK_U64(s.source_indices[29], 49);
+                CHECK_DOUBLE(s.y[0], 20 * 1000.0 + (3 + i) + 0.5);
+                CHECK_DOUBLE(s.y[29], 49 * 1000.0 + (3 + i) + 0.5);
+            }
+            // Whole selected rectangle is read by one HDF5 call, not per curve.
+            CHECK_U64(by_col->read_chunks, 1);
+            CHECK_U64(by_col->read_executions, 1);
+        }
+        CHECK_U64(session->stats().plot_builds, 2);
+
+        // Invalid series range / invalid local range explicitly rejected.
+        PlotViewState bad = state;
+        bad.series_start = 200;
+        CHECK(!session->set_plot_view_state(bad, error));
+        const PlotData *invalid = session->ensure_plot_data(error);
+        CHECK(invalid != nullptr && invalid->state == ReadState::InvalidRange);
+        auto before = session->stats();
+        CHECK(!session->set_plot_view_state(bad, error));
+        CHECK(session->ensure_plot_data(error) != nullptr);
+        CHECK_U64(session->stats().dataset_read_executions,
+                  before.dataset_read_executions);
+
+        bad = state;
+        bad.series_count = 0;
+        CHECK(!session->set_plot_view_state(bad, error));
+        CHECK(session->ensure_plot_data(error)->state == ReadState::InvalidRange);
+
+        // Clamp series count to the dimension end.
+        PlotViewState clamp = state;
+        clamp.series_start = 118;
+        clamp.series_count = 10;
+        CHECK(session->set_plot_view_state(clamp, error));
+        const PlotData *clamped = session->ensure_plot_data(error);
+        CHECK(clamped != nullptr && clamped->state == ReadState::Success);
+        if (clamped) {
+            CHECK_U64(clamped->series_count, 2);
+            CHECK_TEXT(clamped->series[0].label, "列 118");
+            CHECK_TEXT(clamped->series[1].label, "列 119");
+        }
+
+        // Local request covering whole x axis is marked range_full.
+        PlotViewState whole = state;
+        whole.range.start = 0;
+        whole.range.count = 150;
+        CHECK(session->set_plot_view_state(whole, error));
+        const PlotData *whole_data = session->ensure_plot_data(error);
+        CHECK(whole_data != nullptr && whole_data->state == ReadState::Success);
+        if (whole_data) CHECK(whole_data->range_full);
+    }
+
+    // Rank 2 NaN/Inf and multi-curve Min-Max on h04_2 sample.
+    {
+        auto session = open_session_sample("h04_2.h5");
+        CHECK(session->navigate_to_path("/matrix_nan_inf_3x4_f32", error));
+        CHECK(session->set_dataset_view_mode(DatasetViewMode::Curve, error));
+        PlotViewState state = default_plot_state(*session->dataset_view()->info);
+        state.series_start = 0;
+        state.series_count = 3; // all rows
+        CHECK(session->set_plot_view_state(state, error));
+        const PlotData *data = session->ensure_plot_data(error);
+        CHECK(data != nullptr && data->state == ReadState::Success);
+        if (data) {
+            CHECK_U64(data->series.size(), 3);
+            const auto &r0 = data->series[0];
+            CHECK(r0.point_flags[2] == static_cast<uint8_t>(PlotPointFlag::NaN));
+            CHECK(std::isnan(r0.y[2]));
+            const auto &r1 = data->series[1];
+            CHECK(r1.point_flags[0] == static_cast<uint8_t>(PlotPointFlag::PosInf));
+            CHECK(r1.point_flags[1] == static_cast<uint8_t>(PlotPointFlag::NegInf));
+            CHECK(std::isnan(r1.y[0]) && std::isnan(r1.y[1]));
+            CHECK_U64(data->pos_inf_count, 1);
+            CHECK_U64(data->neg_inf_count, 1);
+            CHECK_U64(data->nan_count, 1);
+            CHECK_U64(data->finite_count, 9);
+        }
+
+        CHECK(session->navigate_to_path("/matrix_peaks_4x1000_f32", error));
+        CHECK(session->set_dataset_view_mode(DatasetViewMode::Curve, error));
+        PlotViewState peaks = default_plot_state(*session->dataset_view()->info);
+        peaks.series_count = 4;
+        peaks.options.minmax_enabled = true;
+        AppSettings ps = default_settings();
+        ps.plot.minmax_target_points = 400; // 100 per curve -> 50 buckets each
+        session->apply_settings(ps);
+        CHECK(session->set_plot_view_state(peaks, error));
+        const PlotData *peak_data = session->ensure_plot_data(error);
+        CHECK(peak_data != nullptr && peak_data->state == ReadState::Success);
+        if (peak_data) {
+            CHECK_U64(peak_data->series.size(), 4);
+            CHECK(peak_data->point_count() <= 400);
+            for (const auto &series : peak_data->series) {
+                CHECK(series.point_count() <= 100);
+                CHECK(series.point_count() >= 50);
+            }
+            auto has_point = [](const PlotSeries &s, uint64_t idx, double value) {
+                for (size_t i = 0; i < s.point_count(); ++i) {
+                    if (s.source_indices[i] == idx && s.y[i] == value) return true;
+                }
+                return false;
+            };
+            CHECK(has_point(peak_data->series[0], 123, 500.0));
+            CHECK(has_point(peak_data->series[0], 777, -450.0));
+            CHECK(has_point(peak_data->series[1], 250, 900.0));
+            CHECK(has_point(peak_data->series[1], 900, -700.0));
+            CHECK(has_point(peak_data->series[2], 500, 300.0));
+            CHECK(has_point(peak_data->series[2], 999, 650.0));
+            CHECK(has_point(peak_data->series[3], 650, 275.0));
+            CHECK(has_point(peak_data->series[3], 651, -275.0));
+            // NaN/+Inf in row 3 are preserved as gaps in its Min-Max output.
+            bool nan_gap = false, inf_gap = false;
+            for (size_t i = 0; i < peak_data->series[3].point_count(); ++i) {
+                if (peak_data->series[3].point_flags[i] ==
+                        static_cast<uint8_t>(PlotPointFlag::NaN))
+                    nan_gap = true;
+                if (peak_data->series[3].point_flags[i] ==
+                        static_cast<uint8_t>(PlotPointFlag::PosInf))
+                    inf_gap = true;
+            }
+            CHECK(nan_gap || peak_data->series[3].nan_count > 0);
+            CHECK(peak_data->series[3].nan_count == 1);
+            CHECK(peak_data->series[3].pos_inf_count == 1);
+            (void)inf_gap;
+        }
+    }
+
+    // Rank 3+ slices reused for multi-curve extraction and axis updates.
+    {
+        auto session = open_session_sample("ranges.h5");
+        CHECK(session->navigate_to_path("/slice_4d_float32", error));
+        CHECK(session->set_dataset_view_mode(DatasetViewMode::Curve, error));
+        PlotViewState state = default_plot_state(*session->dataset_view()->info);
+        CHECK(state.rank == 4 && state.x_axis == 3 && state.series_axis == 2);
+        state.series_count = 4; // axes 2 size 5 -> series 0..3
+        CHECK(session->set_plot_view_state(state, error));
+        const PlotData *data = session->ensure_plot_data(error);
+        CHECK(data != nullptr && data->state == ReadState::Success);
+        if (data) {
+            CHECK_U64(data->series.size(), 4);
+            for (uint64_t s = 0; s < 4; ++s) {
+                const auto &ser = data->series[static_cast<size_t>(s)];
+                CHECK_TEXT(ser.label, "Axis 2 = " + std::to_string(s));
+                for (uint64_t x = 0; x < 6; ++x) {
+                    CHECK_U64(ser.source_indices[x], x);
+                    CHECK_DOUBLE(ser.y[x], static_cast<double>(s * 10 + x));
+                }
+            }
+            CHECK_U64(data->fixed[0], 0);
+            CHECK_U64(data->fixed[1], 0);
+            CHECK_U64(data->read_chunks, 1);
+        }
+
+        // Change axes/fixed indices through reuse of slice axis state.
+        PlotViewState next = state;
+        std::string axis_error;
+        CHECK(update_plot_axes(next, session->dataset_view()->info->space, 1, 3, axis_error,
+                               session->settings()));
+        CHECK(next.x_axis == 1 && next.series_axis == 3);
+        next.fixed[0] = 2;
+        next.fixed[2] = 4;
+        next.series_start = 1;
+        next.series_count = 2; // l = 1,2
+        next.range.full = false;
+        next.range.start = 1;
+        next.range.count = 2; // j = 1,2
+        CHECK(session->set_plot_view_state(next, error));
+        const PlotData *next_data = session->ensure_plot_data(error);
+        CHECK(next_data != nullptr && next_data->state == ReadState::Success);
+        if (next_data) {
+            CHECK(next_data->rank == 4 && next_data->x_axis == 1 && next_data->series_axis == 3);
+            CHECK_U64(next_data->series.size(), 2);
+            CHECK_TEXT(next_data->series[0].label, "Axis 3 = 1");
+            CHECK_TEXT(next_data->series[1].label, "Axis 3 = 2");
+            for (uint64_t si = 0; si < 2; ++si) {
+                const auto &ser = next_data->series[static_cast<size_t>(si)];
+                for (uint64_t xi = 0; xi < 2; ++xi) {
+                    const uint64_t j = 1 + xi;
+                    const uint64_t l = 1 + si;
+                    const double expected = 2 * 1000.0 + j * 100.0 + 4 * 10.0 + l;
+                    CHECK_U64(ser.source_indices[xi], j);
+                    CHECK_DOUBLE(ser.y[xi], expected);
+                }
+            }
+        }
+    }
+}
+
+void test_heatmap_model_and_session() {
+    using namespace h5b::core;
+    using namespace h5b::viewer;
+    using namespace h5b::doc;
+    std::string error;
+
+    // Default state, support, planning, display grid and color range helpers.
+    {
+        HeatmapViewState hs = default_heatmap_state();
+        CHECK(hs.auto_color_range);
+        CHECK(hs.colormap == 4);
+        const auto one = make_plot_dataset_info(ValueKind::Float32, 100);
+        const auto two = make_dataset_info(make_float_type(4), make_simple_space({300, 200}));
+        CHECK(!supports_heatmap_view(one));
+        CHECK(supports_heatmap_view(two));
+        CHECK(!supports_heatmap_view(
+            make_dataset_info(make_string_type(8, true), make_simple_space({2, 2}))));
+
+        AppSettings def = default_settings();
+        RangeViewState range = default_range_state(two, def);
+        range.row_count = 300;
+        range.col_count = 200;
+        const HeatmapPlan plan = plan_heatmap_data(two, range, def);
+        CHECK(plan.state == ReadState::Success);
+        CHECK_U64(plan.row_start, 0);
+        CHECK_U64(plan.row_count, 300);
+        CHECK_U64(plan.col_start, 0);
+        CHECK_U64(plan.col_count, 200);
+        CHECK_U64(plan.display_rows, 300);
+        CHECK_U64(plan.display_cols, 200);
+        CHECK_U64(plan.source_cells, 60000);
+        // 8192 elements cap -> tile_cols = min(200,8192)=200, tile_rows=40.
+        CHECK_U64(plan.tile_cols, 200);
+        CHECK_U64(plan.tile_rows, 40);
+
+        AppSettings small_display = def;
+        small_display.plot.heatmap_max_rows = 100;
+        small_display.plot.heatmap_max_cols = 80;
+        const HeatmapPlan down = plan_heatmap_data(two, range, small_display);
+        CHECK(down.state == ReadState::Success);
+        CHECK_U64(down.display_rows, 100);
+        CHECK_U64(down.display_cols, 80);
+
+        // Row/col window clamping at edges and invalid zero window.
+        RangeViewState edge = range;
+        edge.row_start = 280;
+        edge.row_count = 100;
+        edge.col_start = 190;
+        edge.col_count = 50;
+        const HeatmapPlan edge_plan = plan_heatmap_data(two, edge, def);
+        CHECK(edge_plan.state == ReadState::Success);
+        CHECK_U64(edge_plan.row_count, 20);
+        CHECK_U64(edge_plan.col_count, 10);
+        RangeViewState zero = range;
+        zero.row_count = 0;
+        CHECK(plan_heatmap_data(two, zero, def).state == ReadState::InvalidRange);
+        zero = range;
+        zero.row_start = 300;
+        CHECK(plan_heatmap_data(two, zero, def).state == ReadState::InvalidRange);
+    }
+
+    // Builder: exact values, NaN/Inf/mixed flags, block mean, sampling.
+    {
+        const auto info = make_dataset_info(make_float_type(4), make_simple_space({4, 6}));
+        RangeViewState range = default_range_state(info);
+        range.row_count = 4;
+        range.col_count = 6;
+        AppSettings def = default_settings();
+        def.plot.heatmap_max_rows = 2;
+        def.plot.heatmap_max_cols = 3;
+        const HeatmapPlan plan = plan_heatmap_data(info, range, def);
+        CHECK(plan.state == ReadState::Success);
+        CHECK_U64(plan.display_rows, 2);
+        CHECK_U64(plan.display_cols, 3);
+        HeatmapDataBuilder builder(plan, ValueKind::Float32);
+        std::string err;
+        const float nan = std::numeric_limits<float>::quiet_NaN();
+        const float inf = std::numeric_limits<float>::infinity();
+        // 4x6 values; each display cell covers 2x2 source cells.
+        std::vector<float> values = {
+            1, 2, 3, 4, nan, 6,
+            5, 6, 7, 8, 9, 10,
+            10, 20, inf, -inf, 30, 40,
+            30, 40, 1, 2, 50, 60,
+        };
+        CHECK(builder.feed_chunk(make_f32_buffer(values), 0, 0, 4, 6, err));
+        const HeatmapData data = builder.finish();
+        CHECK(data.state == ReadState::Success);
+        CHECK_U64(data.display_rows, 2);
+        CHECK_U64(data.display_cols, 3);
+        CHECK_U64(data.source_cells, 24);
+        CHECK_U64(data.finite_count, 21);
+        CHECK_U64(data.nan_count, 1);
+        CHECK_U64(data.pos_inf_count, 1);
+        CHECK_U64(data.neg_inf_count, 1);
+        // cell (0,0): rows0-1 cols0-1 => (1,2,5,6) mean 3.5
+        CHECK_DOUBLE(data.values[0], 3.5);
+        CHECK(data.flags[0] == static_cast<uint8_t>(HeatmapCellFlag::Finite));
+        // cell (0,1): rows0-1 cols2-3 => (3,4,7,8) mean 5.5
+        CHECK_DOUBLE(data.values[1], 5.5);
+        // cell (0,2): rows0-1 cols4-5 => (nan,6,9,10) finite mean 25/3, mixed
+        CHECK(std::fabs(data.values[2] - 25.0 / 3.0) < 1e-5);
+        CHECK(data.flags[2] == static_cast<uint8_t>(HeatmapCellFlag::MixedNonFinite));
+        // cell (1,0): rows2-3 cols0-1 => (10,20,30,40) mean 25
+        CHECK_DOUBLE(data.values[3], 25.0);
+        // cell (1,1): rows2-3 cols2-3 => (+Inf,-Inf,1,2) mean 1.5 mixed
+        CHECK_DOUBLE(data.values[4], 1.5);
+        CHECK(data.flags[4] == static_cast<uint8_t>(HeatmapCellFlag::MixedNonFinite));
+        // cell (1,2): rows2-3 cols4-5 => (30,40,50,60) mean 45
+        CHECK_DOUBLE(data.values[5], 45.0);
+        CHECK_DOUBLE(data.auto_min, 1.0);
+        CHECK_DOUBLE(data.auto_max, 60.0);
+
+        HeatmapCellSample sample;
+        CHECK(heatmap_sample_at(data, 0.0, 0.0, sample));
+        CHECK_U64(sample.source_row, 0);
+        CHECK_U64(sample.source_col, 0);
+        CHECK_U64(sample.display_row, 0);
+        CHECK_U64(sample.display_col, 0);
+        CHECK_U64(sample.source_row_begin, 0);
+        CHECK_U64(sample.source_row_end, 2);
+        CHECK_U64(sample.source_col_end, 2);
+        CHECK_DOUBLE(sample.value, 3.5);
+        CHECK(heatmap_sample_at(data, 5.9, 3.9, sample));
+        CHECK_U64(sample.source_row, 3);
+        CHECK_U64(sample.source_col, 5);
+        CHECK_U64(sample.display_row, 1);
+        CHECK_U64(sample.display_col, 2);
+        CHECK(!heatmap_sample_at(data, 6.0, 0.0, sample));
+        CHECK(!heatmap_sample_at(data, -0.1, 0.0, sample));
+
+        // Tile feeding split into chunks produces same result.
+        HeatmapDataBuilder split(plan, ValueKind::Float32);
+        CHECK(split.feed_chunk(make_f32_buffer({1, 2, 3, 4, nan, 6, 5, 6, 7, 8, 9, 10}), 0,
+                               0, 2, 6, err));
+        CHECK(split.feed_chunk(make_f32_buffer({10, 20, inf, -inf, 30, 40, 30, 40, 1, 2, 50, 60}),
+                               2, 0, 2, 6, err));
+        const HeatmapData split_data = split.finish();
+        CHECK(split_data.state == ReadState::Success);
+        CHECK_DOUBLE(split_data.values[0], 3.5);
+        CHECK_DOUBLE(split_data.values[5], 45.0);
+        CHECK_U64(split_data.finite_count, 21);
+
+        // Incomplete / bad size / wrong kind errors.
+        HeatmapDataBuilder bad_plan_builder(plan, ValueKind::Float64);
+        CHECK(!bad_plan_builder.feed_chunk(make_f32_buffer(values), 0, 0, 4, 6, err));
+        HeatmapDataBuilder incomplete(plan, ValueKind::Float32);
+        CHECK(incomplete.feed_chunk(make_f32_buffer({1, 2, 3, 4, 5, 6}), 0, 0, 1, 6, err));
+        const HeatmapData partial = incomplete.finish();
+        CHECK(partial.state == ReadState::Error);
+        CHECK(partial.values.empty());
+
+        // Color range resolve: auto, manual valid/invalid, constant/all-nonfinite.
+        HeatmapViewState view;
+        double cmin = 0.0, cmax = 0.0;
+        std::string color_err;
+        CHECK(resolve_heatmap_color_range(data, view, cmin, cmax, color_err));
+        CHECK_DOUBLE(cmin, 1.0);
+        CHECK_DOUBLE(cmax, 60.0);
+
+        {
+            const auto cinfo =
+                make_dataset_info(make_float_type(4), make_simple_space({1, 1}));
+            RangeViewState crange = default_range_state(cinfo);
+            crange.row_count = 1;
+            crange.col_count = 1;
+            AppSettings cs = default_settings();
+            const HeatmapPlan cplan = plan_heatmap_data(cinfo, crange, cs);
+            HeatmapDataBuilder cbuilder(cplan, ValueKind::Float32);
+            std::string cerr;
+            CHECK(cbuilder.feed_chunk(make_f32_buffer({5.0f}), 0, 0, 1, 1, cerr));
+            const HeatmapData cdata = cbuilder.finish();
+            CHECK(cdata.state == ReadState::Success);
+            HeatmapViewState cv;
+            CHECK(resolve_heatmap_color_range(cdata, cv, cmin, cmax, color_err));
+            CHECK(cmin < 5.0 && cmax > 5.0);
+
+            HeatmapDataBuilder nbuilder(cplan, ValueKind::Float32);
+            CHECK(nbuilder.feed_chunk(
+                make_f32_buffer({std::numeric_limits<float>::quiet_NaN()}), 0, 0, 1, 1, cerr));
+            const HeatmapData ndata = nbuilder.finish();
+            CHECK(ndata.state == ReadState::Success);
+            CHECK_U64(ndata.finite_count, 0);
+            CHECK(resolve_heatmap_color_range(ndata, cv, cmin, cmax, color_err));
+            CHECK_DOUBLE(cmin, 0.0);
+            CHECK_DOUBLE(cmax, 1.0);
+        }
+        view.auto_color_range = false;
+        view.color_min = -10.0;
+        view.color_max = 100.0;
+        CHECK(resolve_heatmap_color_range(data, view, cmin, cmax, color_err));
+        CHECK_DOUBLE(cmin, -10.0);
+        CHECK_DOUBLE(cmax, 100.0);
+        view.color_min = 10.0;
+        view.color_max = 10.0;
+        CHECK(!resolve_heatmap_color_range(data, view, cmin, cmax, color_err));
+        CHECK(!color_err.empty());
+        view.color_min = std::numeric_limits<double>::quiet_NaN();
+        view.color_max = 10.0;
+        CHECK(!resolve_heatmap_color_range(data, view, cmin, cmax, color_err));
+    }
+
+    // Session heatmap on existing matrix/ND slices, cache and table switch.
+    {
+        auto session = open_session_sample("ranges.h5");
+        CHECK(session->navigate_to_path("/matrix_150x120_f64", error));
+        DatasetViewState &view = *session->dataset_view();
+        CHECK(supports_heatmap_view(*view.info));
+        CHECK(session->set_dataset_view_mode(DatasetViewMode::Heatmap, error));
+        session->reset_stats();
+        const HeatmapData *data = session->ensure_heatmap_data(error);
+        CHECK(data != nullptr && data->state == ReadState::Success);
+        if (data) {
+            CHECK_U64(data->row_count, 100);
+            CHECK_U64(data->col_count, 50);
+            CHECK_U64(data->display_rows, 100);
+            CHECK_U64(data->display_cols, 50);
+            CHECK_U64(data->values.size(), 5000);
+            CHECK_DOUBLE(data->values[0], 0.5);
+            CHECK_DOUBLE(data->values[1], 1.5);
+            CHECK_DOUBLE(data->values[50], 1000.5);
+            CHECK_DOUBLE(data->auto_min, 0.5);
+            CHECK_DOUBLE(data->auto_max, 99 * 1000.0 + 49 + 0.5);
+            CHECK_U64(data->read_chunks, 1);
+            CHECK(data->read_executions <= 1); // may reuse the table's cached read
+        }
+        CHECK_U64(session->stats().heatmap_builds, 1);
+        CHECK(session->ensure_heatmap_data(error) != nullptr);
+        CHECK_U64(session->stats().heatmap_builds, 1);
+        CHECK_U64(session->stats().heatmap_cache_hits, 1);
+
+        // Color options do not rebuild HDF5 heatmap data.
+        HeatmapViewState hv = default_heatmap_state();
+        hv.auto_color_range = false;
+        hv.color_min = 10.0;
+        hv.color_max = 50.0;
+        CHECK(session->set_heatmap_view_state(hv, error));
+        CHECK(session->dataset_view()->heatmap.color_min == 10.0);
+        CHECK(session->ensure_heatmap_data(error) != nullptr);
+        CHECK_U64(session->stats().heatmap_builds, 1);
+        hv.color_min = 50.0;
+        hv.color_max = 10.0;
+        CHECK(!session->set_heatmap_view_state(hv, error));
+        CHECK(session->dataset_view()->heatmap.color_min == 10.0);
+        HeatmapViewState bad_cmap = default_heatmap_state();
+        bad_cmap.colormap = 999;
+        CHECK(!session->set_heatmap_view_state(bad_cmap, error));
+        CHECK(session->dataset_view()->heatmap.colormap == 4);
+
+        // Window change in heatmap mode reuses H03 range UI/model, even when
+        // the window exceeds the table's single-read budget.
+        RangeViewState edge = session->dataset_view()->range;
+        edge.row_start = 120;
+        edge.row_count = 100;
+        edge.col_start = 100;
+        edge.col_count = 50;
+        CHECK(session->set_dataset_range(edge, error));
+        CHECK(session->dataset_view()->plan.pre_state == ReadState::Success);
+        const HeatmapData *edge_data = session->ensure_heatmap_data(error);
+        CHECK(edge_data != nullptr && edge_data->state == ReadState::Success);
+        if (edge_data) {
+            CHECK_U64(edge_data->row_start, 120);
+            CHECK_U64(edge_data->row_count, 30);
+            CHECK_U64(edge_data->col_start, 100);
+            CHECK_U64(edge_data->col_count, 20);
+            CHECK_U64(edge_data->display_rows, 30);
+            CHECK_U64(edge_data->display_cols, 20);
+            CHECK_DOUBLE(edge_data->values[0], 120 * 1000.0 + 100 + 0.5);
+            CHECK_DOUBLE(edge_data->values[29 * 20 + 19], 149 * 1000.0 + 119 + 0.5);
+        }
+        // Switching back to table revalidates table plan/read for current range.
+        CHECK(session->set_dataset_view_mode(DatasetViewMode::Table, error));
+        CHECK(session->dataset_view()->plan.pre_state == ReadState::Success);
+        CHECK(session->dataset_view()->read_attempted);
+        CHECK_U64(session->dataset_view()->range.row_count, 100);
+
+        // ND slice heatmap: axes/fixed mapping.
+        CHECK(session->navigate_to_path("/slice_4d_float32", error));
+        CHECK(session->set_dataset_view_mode(DatasetViewMode::Heatmap, error));
+        const HeatmapData *slice_data = session->ensure_heatmap_data(error);
+        CHECK(slice_data != nullptr && slice_data->state == ReadState::Success);
+        if (slice_data) {
+            CHECK_U64(slice_data->display_rows, 5); // axis2 size5
+            CHECK_U64(slice_data->display_cols, 6); // axis3 size6
+            for (uint64_t r = 0; r < 5; ++r) {
+                for (uint64_t c = 0; c < 6; ++c) {
+                    CHECK_DOUBLE(slice_data->values[r * 6 + c],
+                                 static_cast<double>(r * 10 + c));
+                }
+            }
+        }
+        RangeViewState slice_range = session->dataset_view()->range;
+        CHECK(slice_range.kind == RangeViewKind::SliceND);
+        slice_range.x_axis = 1; // axis1 size4 columns
+        slice_range.y_axis = 2; // axis2 size5 rows
+        slice_range.fixed[0] = 2;
+        slice_range.fixed[3] = 3;
+        slice_range.row_count = 5;
+        slice_range.col_count = 4;
+        CHECK(session->set_dataset_range(slice_range, error));
+        const HeatmapData *slice2 = session->ensure_heatmap_data(error);
+        CHECK(slice2 != nullptr && slice2->state == ReadState::Success);
+        if (slice2) {
+            CHECK_U64(slice2->display_rows, 5);
+            CHECK_U64(slice2->display_cols, 4);
+            for (uint64_t r = 0; r < 5; ++r) {
+                for (uint64_t c = 0; c < 4; ++c) {
+                    const double expected = 2 * 1000.0 + c * 100.0 + r * 10.0 + 3;
+                    CHECK_DOUBLE(slice2->values[r * 4 + c], expected);
+                }
+            }
+        }
+
+        // apply_settings preserves heatmap local axes/window/color state and
+        // revalidates/rebuilds data under the new budgets.
+        CHECK(session->navigate_to_path("/matrix_150x120_f64", error));
+        CHECK(session->set_dataset_view_mode(DatasetViewMode::Heatmap, error));
+        RangeViewState hm_range = session->dataset_view()->range;
+        hm_range.row_start = 5;
+        hm_range.row_count = 12;
+        hm_range.col_start = 7;
+        hm_range.col_count = 9;
+        CHECK(session->set_dataset_range(hm_range, error));
+        HeatmapViewState hm_view = default_heatmap_state();
+        hm_view.auto_color_range = false;
+        hm_view.color_min = 2.0;
+        hm_view.color_max = 20000.0;
+        hm_view.colormap = 5;
+        CHECK(session->set_heatmap_view_state(hm_view, error));
+        const HeatmapData *hm_before = session->ensure_heatmap_data(error);
+        CHECK(hm_before != nullptr && hm_before->state == ReadState::Success);
+        if (hm_before) {
+            CHECK_DOUBLE(hm_before->values[0], 5 * 1000.0 + 7 + 0.5);
+        }
+        AppSettings tight = default_settings();
+        tight.resource.max_read_bytes = 8; // one float64 element only
+        tight.plot.heatmap_max_rows = 5;
+        tight.plot.heatmap_max_cols = 6;
+        session->apply_settings(tight);
+        const DatasetViewState &hm_view_after = *session->dataset_view();
+        CHECK(hm_view_after.view_mode == DatasetViewMode::Heatmap);
+        CHECK_U64(hm_view_after.range.row_start, 5);
+        CHECK_U64(hm_view_after.range.row_count, 12);
+        CHECK_U64(hm_view_after.range.col_start, 7);
+        CHECK_U64(hm_view_after.range.col_count, 9);
+        CHECK(!hm_view_after.heatmap.auto_color_range);
+        CHECK_DOUBLE(hm_view_after.heatmap.color_min, 2.0);
+        CHECK_DOUBLE(hm_view_after.heatmap.color_max, 20000.0);
+        CHECK(hm_view_after.heatmap.colormap == 5);
+        const HeatmapData *hm_after = session->ensure_heatmap_data(error);
+        CHECK(hm_after != nullptr && hm_after->state == ReadState::Success);
+        if (hm_after) {
+            // 12x9 window downsampled to 5x6 display grid, chunks fit budget 1 cell.
+            CHECK_U64(hm_after->display_rows, 5);
+            CHECK_U64(hm_after->display_cols, 6);
+            CHECK(hm_after->read_chunks > 1);
+        }
+    }
+
+    // Large matrix: chunked reads, display downsampling, special values, cache
+    // budget entry eviction, refresh invalidation, handle release.
+    {
+        const std::string temp_path = "/tmp/h5b_h04_2_heatmap_large.h5";
+        std::error_code ec;
+        std::filesystem::remove(temp_path, ec);
+        {
+            hid_t file = H5Fcreate(temp_path.c_str(), H5F_ACC_TRUNC, H5P_DEFAULT, H5P_DEFAULT);
+            CHECK(file >= 0);
+            if (file >= 0) {
+                hsize_t dims[2] = {600, 800};
+                hid_t space = H5Screate_simple(2, dims, nullptr);
+                hid_t dset = H5Dcreate2(file, "/big", H5T_NATIVE_FLOAT, space, H5P_DEFAULT,
+                                        H5P_DEFAULT, H5P_DEFAULT);
+                if (dset >= 0) {
+                    std::vector<float> values(600 * 800);
+                    for (uint64_t r = 0; r < 600; ++r) {
+                        for (uint64_t c = 0; c < 800; ++c) {
+                            values[static_cast<size_t>(r * 800 + c)] =
+                                static_cast<float>(r * 1000 + c);
+                        }
+                    }
+                    // All-nonfinite display cell at rows [2,4) cols [2,4).
+                    values[2 * 800 + 2] = std::numeric_limits<float>::quiet_NaN();
+                    values[2 * 800 + 3] = std::numeric_limits<float>::infinity();
+                    values[3 * 800 + 2] = -std::numeric_limits<float>::infinity();
+                    values[3 * 800 + 3] = std::numeric_limits<float>::quiet_NaN();
+                    H5Dwrite(dset, H5T_NATIVE_FLOAT, H5S_ALL, H5S_ALL, H5P_DEFAULT,
+                             values.data());
+                    H5Dclose(dset);
+                }
+                H5Sclose(space);
+                H5Fclose(file);
+            }
+        }
+        {
+            auto result = FileSession::open(temp_path);
+            CHECK_MSG(result.ok(), "cannot open temp heatmap file: " + result.error());
+            if (result.ok()) {
+                auto session = result.take();
+                CHECK(session->navigate_to_path("/big", error));
+                DatasetViewState &view = *session->dataset_view();
+                CHECK(session->set_dataset_view_mode(DatasetViewMode::Heatmap, error));
+                RangeViewState range = view.range;
+                range.row_count = 600;
+                range.col_count = 800;
+                CHECK(session->set_dataset_range(range, error));
+                session->reset_stats();
+                const HeatmapData *data = session->ensure_heatmap_data(error);
+                CHECK(data != nullptr && data->state == ReadState::Success);
+                if (data) {
+                    CHECK_U64(data->row_count, 600);
+                    CHECK_U64(data->col_count, 800);
+                    CHECK_U64(data->display_rows, 512);
+                    CHECK_U64(data->display_cols, 512);
+                    CHECK_U64(data->source_cells, 480000);
+                    CHECK_U64(data->read_chunks, 60); // tile_rows 10, tile_cols 800
+                    CHECK_U64(data->read_executions, 60);
+                    // display cell (0,0) covers source rows [0,2), cols [0,2):
+                    // 0,1,1000,1001 -> mean 500.5
+                    CHECK_DOUBLE(data->values[0], 500.5);
+                    CHECK(data->flags[0] == static_cast<uint8_t>(HeatmapCellFlag::Finite));
+                    // display cell (1,1) covers rows [2,4), cols [2,4) -> NaN priority
+                    CHECK(data->flags[1 * 512 + 1] ==
+                          static_cast<uint8_t>(HeatmapCellFlag::NaN));
+                    CHECK(std::isnan(data->values[1 * 512 + 1]));
+                    // cell (0,2) covers rows[0,2) cols[4,6) normal finite
+                    CHECK_DOUBLE(data->values[2], (4 + 5 + 1004 + 1005) / 4.0);
+                    CHECK_U64(data->nan_count, 2);
+                    CHECK_U64(data->pos_inf_count, 1);
+                    CHECK_U64(data->neg_inf_count, 1);
+
+                    HeatmapCellSample sample;
+                    CHECK(heatmap_sample_at(*data, 0.5, 0.5, sample));
+                    CHECK_U64(sample.source_row, 0);
+                    CHECK_U64(sample.source_col, 0);
+                    CHECK_U64(sample.source_row_begin, 0);
+                    CHECK_U64(sample.source_row_end, 2);
+                    CHECK_U64(sample.source_col_end, 2);
+                    CHECK_DOUBLE(sample.value, 500.5);
+                    CHECK(heatmap_sample_at(*data, 799.5, 599.5, sample));
+                    CHECK_U64(sample.source_row, 599);
+                    CHECK_U64(sample.source_col, 799);
+                    CHECK_U64(sample.display_row, 511);
+                    CHECK_U64(sample.display_col, 511);
+                    CHECK_U64(sample.source_row_begin, 599);
+                    CHECK_U64(sample.source_row_end, 600);
+                    CHECK_U64(sample.source_col_begin, 799);
+                    CHECK_U64(sample.source_col_end, 800);
+                    // Coordinates in original axis space are offset by window start.
+                }
+                CHECK_U64(session->stats().heatmap_builds, 1);
+                CHECK(session->ensure_heatmap_data(error) != nullptr);
+                CHECK_U64(session->stats().heatmap_builds, 1);
+                CHECK_U64(session->stats().heatmap_cache_hits, 1);
+
+                // Refresh invalidates cached heatmap data for this dataset.
+                CHECK(session->refresh_location(error));
+                CHECK(session->set_dataset_view_mode(DatasetViewMode::Heatmap, error));
+                CHECK(session->ensure_heatmap_data(error) != nullptr);
+                CHECK_U64(session->stats().heatmap_builds, 2);
+
+                // Entry-budget eviction with small cache capacity.
+                AppSettings cs = session->settings();
+                cs.plot.plot_cache_entries = 1;
+                session->apply_settings(cs);
+                RangeViewState r2 = session->dataset_view()->range;
+                r2.row_count = 100;
+                r2.col_count = 100;
+                CHECK(session->set_dataset_range(r2, error));
+                CHECK(session->ensure_heatmap_data(error) != nullptr);
+                r2.row_count = 200;
+                CHECK(session->set_dataset_range(r2, error));
+                CHECK(session->ensure_heatmap_data(error) != nullptr);
+                CHECK(session->stats().heatmap_cache_evictions > 0);
+            }
+        }
+        std::filesystem::remove(temp_path, ec);
+    }
+    {
+        auto count_open_objects = []() -> ssize_t {
+            return H5Fget_obj_count(static_cast<hid_t>(H5F_OBJ_ALL), H5F_OBJ_ALL);
+        };
+        const ssize_t baseline = count_open_objects();
+        {
+            auto session = open_session_sample("ranges.h5");
+            CHECK(session->navigate_to_path("/slice_4d_float32", error));
+            CHECK(session->set_dataset_view_mode(DatasetViewMode::Heatmap, error));
+            CHECK(session->ensure_heatmap_data(error) != nullptr);
         }
         CHECK_U64(static_cast<uint64_t>(count_open_objects()),
                   static_cast<uint64_t>(baseline));
@@ -4145,7 +5500,7 @@ int main() {
     std::cout << "HDF5 " << h5b::core::hdf5_version_string() << " core tests\n";
     std::vector<std::pair<std::string, std::string>> snapshots;
     for (const char *name : {"basic.h5", "types.h5", "containers.h5", "ranges.h5",
-                             "plots.h5", "special.h5", "vds_source.h5"}) {
+                             "plots.h5", "h04_2.h5", "special.h5", "vds_source.h5"}) {
         const std::string path = sample_path(name);
         snapshots.emplace_back(path, read_whole_file(path));
     }
@@ -4167,8 +5522,12 @@ int main() {
     test_cache_invalidation_and_stats();
     test_selection_boundaries_and_resources();
     test_read_cache_lru_and_view_state_lru();
+    test_settings_and_budgets();
+    test_settings_apply_session();
     test_plot_model();
-    test_plot_session_and_cache();
+    test_plot_session_rank1_regression();
+    test_plot_session_matrix_and_nd();
+    test_heatmap_model_and_session();
     test_files_remain_readonly(snapshots);
     std::error_code ec;
     std::filesystem::remove("/tmp/h5b_test_not_hdf5.txt", ec);

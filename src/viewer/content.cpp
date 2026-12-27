@@ -19,13 +19,21 @@ bool multiply_u64(uint64_t a, uint64_t b, uint64_t &out) {
     return core::checked_mul_u64(a, b, out);
 }
 
-ReadLimits base_limits(const BudgetConfig &config) {
+ReadLimits base_limits(const AppSettings &config) {
     ReadLimits limits;
-    limits.max_elements = config.main_matrix_elements;
-    limits.max_bytes = config.main_read_bytes;
-    limits.max_vlen_alloc_bytes = config.main_vlen_alloc_bytes;
+    limits.max_elements = config.resource.max_read_elements;
+    limits.max_bytes = config.resource.max_read_bytes;
+    limits.max_vlen_alloc_bytes = config.resource.max_vlen_alloc_bytes;
     limits.allow_unbounded_vlen = false;
     return limits;
+}
+
+std::string limit_text(uint64_t limit) {
+    return limit == 0 ? "不限" : format_count(limit);
+}
+
+std::string byte_limit_text(uint64_t limit) {
+    return limit == 0 ? "不限" : format_byte_size(limit);
 }
 
 ContentPlan failure_plan(ContentPresentation presentation, ReadState state, std::string note) {
@@ -50,18 +58,18 @@ std::string shape_note(const SpaceInfo &space) { return core::format_shape_text(
 
 } // namespace
 
-const BudgetConfig &budgets() {
-    static const BudgetConfig config;
-    return config;
-}
-
 core::DataSelection prefix_selection(const SpaceInfo &space, uint64_t budget_elements) {
     core::DataSelection selection;
     if (space.space_class != SpaceClass::Simple || space.count_overflow || space.dims.empty())
         return selection;
     selection.start.assign(space.dims.size(), 0);
+    if (budget_elements == 0) {
+        // Unified 0=unlimited convention: select the complete space.
+        selection.count = space.dims;
+        return selection;
+    }
     selection.count.assign(space.dims.size(), 0);
-    uint64_t remaining = std::max<uint64_t>(1, budget_elements);
+    uint64_t remaining = budget_elements;
     for (size_t idx = space.dims.size(); idx-- > 0;) {
         const uint64_t dim = space.dims[idx];
         const uint64_t take = std::min(dim, remaining);
@@ -79,8 +87,7 @@ core::DataSelection prefix_selection(const SpaceInfo &space, uint64_t budget_ele
 // Dataset planning
 // ---------------------------------------------------------------------------
 
-ContentPlan plan_dataset_content(const core::DatasetInfo &info) {
-    const BudgetConfig &cfg = budgets();
+ContentPlan plan_dataset_content(const core::DatasetInfo &info, const AppSettings &cfg) {
     const auto &type = info.type;
     const auto &space = info.space;
 
@@ -120,16 +127,17 @@ ContentPlan plan_dataset_content(const core::DatasetInfo &info) {
         if (is_string) {
             if (vlen) {
                 plan.limits.max_elements = 1;
-                plan.limits.max_vlen_alloc_bytes = cfg.main_vlen_alloc_bytes;
-                plan.limits.max_bytes = cfg.main_read_bytes;
+                plan.limits.max_vlen_alloc_bytes = cfg.resource.max_vlen_alloc_bytes;
+                plan.limits.max_bytes = cfg.resource.max_read_bytes;
             } else {
-                if (type.size > cfg.main_read_bytes) {
+                if (budget_exceeded(type.size, cfg.resource.max_read_bytes)) {
                     return failure_plan(ContentPresentation::Text, ReadState::OverBudget,
                                         "文本大小 " + format_count(type.size) +
-                                            " 字节，超过 1 MiB 文本查看上限。");
+                                            " 字节，超过读取字节上限 " +
+                                            byte_limit_text(cfg.resource.max_read_bytes) + "。");
                 }
                 plan.limits.max_elements = 1;
-                plan.limits.max_bytes = cfg.main_read_bytes;
+                plan.limits.max_bytes = cfg.resource.max_read_bytes;
             }
         } else {
             plan.limits.max_elements = 1;
@@ -155,36 +163,50 @@ ContentPlan plan_dataset_content(const core::DatasetInfo &info) {
                 "高维字符串数组（" + std::to_string(rank) + " 维，形状 " + shape_note(space) +
                     "）：本轮仅展示元数据。");
         }
-        const uint64_t budget = vlen ? cfg.main_vlen_string_elements : cfg.main_string_elements;
+        const uint64_t budget = vlen ? cfg.resource.vlen_string_preview_elements
+                                     : cfg.resource.string_preview_elements;
         uint64_t max_elements = budget;
         if (!vlen) {
-            if (type.size > cfg.main_read_bytes) {
+            if (budget_exceeded(type.size, cfg.resource.max_read_bytes)) {
                 return failure_plan(ContentPresentation::Property, ReadState::OverBudget,
                                     "单个固定字符串元素 " + format_count(type.size) +
-                                        " 字节，超过 1 MiB 查看上限。");
+                                        " 字节，超过读取字节上限 " +
+                                        byte_limit_text(cfg.resource.max_read_bytes) + "。");
             }
-            const uint64_t by_bytes =
-                std::max<uint64_t>(1, cfg.main_read_bytes / std::max<size_t>(1, type.size));
-            max_elements = std::min<uint64_t>(max_elements, by_bytes);
+            if (cfg.resource.max_read_bytes != 0) {
+                const uint64_t by_bytes = std::max<uint64_t>(
+                    1, cfg.resource.max_read_bytes / std::max<size_t>(1, type.size));
+                max_elements = max_elements == 0 ? by_bytes
+                                                 : std::min<uint64_t>(max_elements, by_bytes);
+            }
         }
         ContentPlan plan;
         plan.presentation = ContentPresentation::StringTable;
         plan.limits = base_limits(cfg);
-        plan.limits.max_elements = std::max<uint64_t>(1, max_elements);
-        plan.limits.max_bytes = cfg.main_read_bytes;
-        plan.limits.max_vlen_alloc_bytes = cfg.main_vlen_alloc_bytes;
+        plan.limits.max_elements = max_elements;
+        plan.limits.max_bytes = cfg.resource.max_read_bytes;
+        plan.limits.max_vlen_alloc_bytes = cfg.resource.max_vlen_alloc_bytes;
         plan.selection.start.assign(static_cast<size_t>(rank), 0);
         plan.selection.count.assign(static_cast<size_t>(rank), 0);
+        auto capped = [&](uint64_t dim, uint64_t cap) {
+            if (cap == 0) return dim;
+            return std::min<uint64_t>(dim, cap);
+        };
         if (rank == 1) {
-            plan.selection.count[0] = std::min<uint64_t>(space.dims[0], max_elements);
+            plan.selection.count[0] =
+                max_elements == 0 ? space.dims[0] : std::min<uint64_t>(space.dims[0], max_elements);
         } else {
-            const uint64_t cols =
-                std::min<uint64_t>({space.dims[1], static_cast<uint64_t>(cfg.main_matrix_cols),
-                                    max_elements});
-            const uint64_t safe_cols = std::max<uint64_t>(1, cols);
-            const uint64_t rows =
-                std::min<uint64_t>({space.dims[0], static_cast<uint64_t>(cfg.main_matrix_rows),
-                                    std::max<uint64_t>(1, max_elements / safe_cols)});
+            const uint64_t max_cols_cap = cfg.resource.string_preview_cols;
+            uint64_t cols = capped(space.dims[1],
+                                   max_cols_cap == 0 ? 0 : std::min<uint64_t>(max_cols_cap, max_elements == 0 ? max_cols_cap : max_elements));
+            if (max_elements != 0 && max_elements < cols) cols = max_elements;
+            if (cols == 0) cols = 1;
+            uint64_t rows_limit = cfg.resource.string_preview_rows;
+            if (max_elements != 0) {
+                const uint64_t by_elems = std::max<uint64_t>(1, max_elements / cols);
+                rows_limit = rows_limit == 0 ? by_elems : std::min(rows_limit, by_elems);
+            }
+            const uint64_t rows = capped(space.dims[0], rows_limit);
             plan.selection.count[0] = rows;
             plan.selection.count[1] = cols;
         }
@@ -195,11 +217,10 @@ ContentPlan plan_dataset_content(const core::DatasetInfo &info) {
     }
 
     // Numeric arrays (rank 1..N): paged / matrix window / generic 2D slice.
-    return plan_dataset_range(info, default_range_state(info));
+    return plan_dataset_range(info, default_range_state(info, cfg), cfg);
 }
 
-ContentPlan plan_dataset_preview(const core::DatasetInfo &info) {
-    const BudgetConfig &cfg = budgets();
+ContentPlan plan_dataset_preview(const core::DatasetInfo &info, const AppSettings &cfg) {
     const auto &type = info.type;
     const auto &space = info.space;
 
@@ -230,22 +251,24 @@ ContentPlan plan_dataset_preview(const core::DatasetInfo &info) {
     const bool vlen = is_string && type.variable_length;
 
     ContentPlan plan;
-    plan.limits.max_elements = cfg.list_elements;
-    plan.limits.max_bytes = cfg.list_read_bytes;
-    plan.limits.max_vlen_alloc_bytes = cfg.list_vlen_alloc_bytes;
+    plan.limits.max_elements = cfg.resource.list_elements;
+    plan.limits.max_bytes = cfg.resource.list_read_bytes;
+    plan.limits.max_vlen_alloc_bytes = cfg.resource.list_vlen_alloc_bytes;
     plan.limits.allow_unbounded_vlen = false;
 
     if (space.space_class == SpaceClass::Scalar) {
         plan.expected_elements = 1;
         plan.limits.max_elements = 1;
         if (is_string && !vlen) {
-            if (type.size > cfg.list_read_bytes) {
+            if (budget_exceeded(type.size, cfg.resource.list_read_bytes)) {
                 return failure_plan(ContentPresentation::Property, ReadState::OverBudget,
                                     "长文本（" + format_count(type.size) + " 字节）");
             }
-            plan.limits.max_bytes = std::max<size_t>(cfg.list_read_bytes, type.size);
+            if (cfg.resource.list_read_bytes != 0) {
+                plan.limits.max_bytes = std::max<uint64_t>(cfg.resource.list_read_bytes, type.size);
+            }
         }
-        if (vlen) plan.limits.max_vlen_alloc_bytes = cfg.list_vlen_alloc_bytes;
+        if (vlen) plan.limits.max_vlen_alloc_bytes = cfg.resource.list_vlen_alloc_bytes;
         plan.presentation = is_string ? ContentPresentation::Text : ContentPresentation::Scalar;
         return plan;
     }
@@ -253,22 +276,24 @@ ContentPlan plan_dataset_preview(const core::DatasetInfo &info) {
         return failure_plan(ContentPresentation::Property, ReadState::Error, "无法识别的数据空间");
     }
 
-    uint64_t budget = cfg.list_elements;
+    uint64_t budget = cfg.resource.list_elements;
     if (is_string && !vlen) {
-        if (type.size > cfg.list_read_bytes) {
+        if (budget_exceeded(type.size, cfg.resource.list_read_bytes)) {
             return failure_plan(ContentPresentation::Property, ReadState::OverBudget,
                                 "固定字符串元素过大（" + format_count(type.size) + " 字节）");
         }
-        const uint64_t by_bytes =
-            std::max<uint64_t>(1, cfg.list_read_bytes / std::max<size_t>(1, type.size));
-        budget = std::min<uint64_t>(budget, by_bytes);
+        if (cfg.resource.list_read_bytes != 0) {
+            const uint64_t by_bytes = std::max<uint64_t>(
+                1, cfg.resource.list_read_bytes / std::max<size_t>(1, type.size));
+            budget = budget == 0 ? by_bytes : std::min<uint64_t>(budget, by_bytes);
+        }
     }
     plan.selection = prefix_selection(space, budget);
     plan.expected_elements = 1;
     for (uint64_t c : plan.selection.count) plan.expected_elements *= c;
     if (plan.expected_elements == 0)
         return failure_plan(ContentPresentation::Empty, ReadState::Empty, "空数组（0 个元素）");
-    plan.limits.max_elements = std::max<uint64_t>(budget, 1);
+    plan.limits.max_elements = budget;
     plan.selection_is_partial = !simple_selection_is_full(space, plan.selection);
     plan.presentation = is_string ? ContentPresentation::StringTable
                                   : ContentPresentation::NumericTable;
@@ -279,13 +304,13 @@ ContentPlan plan_dataset_preview(const core::DatasetInfo &info) {
 // Attribute planning
 // ---------------------------------------------------------------------------
 
-ContentPlan plan_attribute_content(const core::AttributeInfo &info, bool explicit_detail) {
-    return plan_attribute_content(info, explicit_detail, false);
+ContentPlan plan_attribute_content(const core::AttributeInfo &info, bool explicit_detail,
+                                   const AppSettings &settings) {
+    return plan_attribute_content(info, explicit_detail, false, settings);
 }
 
 ContentPlan plan_attribute_content(const core::AttributeInfo &info, bool explicit_detail,
-                                   bool allow_vlen_explicit) {
-    const BudgetConfig &cfg = budgets();
+                                   bool allow_vlen_explicit, const AppSettings &cfg) {
     const auto &type = info.type;
     const auto &space = info.space;
 
@@ -314,9 +339,10 @@ ContentPlan plan_attribute_content(const core::AttributeInfo &info, bool explici
 
     // Attribute reads are always full-value reads (H5Aread has no hyperslab
     // selection), so budget checks happen before any H5Aread call.
-    const uint64_t max_elements = explicit_detail ? cfg.attr_explicit_elements
-                                                  : cfg.attr_preview_elements;
-    const uint64_t max_bytes = explicit_detail ? cfg.attr_explicit_bytes : cfg.attr_preview_bytes;
+    const uint64_t max_elements = explicit_detail ? cfg.resource.attr_explicit_elements
+                                                  : cfg.resource.attr_preview_elements;
+    const uint64_t max_bytes = explicit_detail ? cfg.resource.attr_explicit_bytes
+                                               : cfg.resource.attr_preview_bytes;
 
     if (is_string && vlen) {
         ContentPlan plan;
@@ -337,15 +363,15 @@ ContentPlan plan_attribute_content(const core::AttributeInfo &info, bool explici
             plan.read_allowed = false;
             return plan;
         }
-        if (elements > cfg.attr_explicit_vlen_elements) {
+        if (budget_exceeded(elements, cfg.resource.attr_explicit_vlen_elements)) {
             plan.pre_state = ReadState::OverBudget;
             plan.note = "可变长度属性元素数量 " + format_count(elements) + " 超过上限 " +
-                        format_count(cfg.attr_explicit_vlen_elements) + "。";
+                        limit_text(cfg.resource.attr_explicit_vlen_elements) + "。";
             plan.read_allowed = false;
             return plan;
         }
-        plan.limits.max_elements = cfg.attr_explicit_vlen_elements;
-        plan.limits.max_bytes = cfg.attr_explicit_bytes;
+        plan.limits.max_elements = cfg.resource.attr_explicit_vlen_elements;
+        plan.limits.max_bytes = cfg.resource.attr_explicit_bytes;
         plan.limits.allow_unbounded_vlen = true;
         plan.read_allowed = true;
         return plan;
@@ -356,7 +382,7 @@ ContentPlan plan_attribute_content(const core::AttributeInfo &info, bool explici
         return failure_plan(ContentPresentation::Property, ReadState::OverBudget,
                             "属性字节数计算溢出。");
     }
-    if (elements > max_elements || bytes > max_bytes) {
+    if (budget_exceeded(elements, max_elements) || budget_exceeded(bytes, max_bytes)) {
         if (!explicit_detail) {
             return failure_plan(ContentPresentation::Property, ReadState::NeedsExplicit,
                                 "属性内容超过自动预览预算（" + format_count(elements) +
@@ -365,8 +391,8 @@ ContentPlan plan_attribute_content(const core::AttributeInfo &info, bool explici
         return failure_plan(ContentPresentation::Property, ReadState::OverBudget,
                             "属性内容（" + format_count(elements) + " 个元素，" +
                                 format_count(bytes) + " 字节）超过单次可读上限（" +
-                                format_count(max_elements) + " 元素 / " +
-                                format_count(max_bytes) + " 字节）。");
+                                limit_text(max_elements) + " 元素 / " +
+                                limit_text(max_bytes) + " 字节）。");
     }
     if (space.space_class == SpaceClass::Simple && space.rank > 2) {
         return failure_plan(ContentPresentation::Property, ReadState::Unsupported,
@@ -375,7 +401,7 @@ ContentPlan plan_attribute_content(const core::AttributeInfo &info, bool explici
     }
 
     ContentPlan plan;
-    plan.limits.max_elements = std::max<uint64_t>(max_elements, 1);
+    plan.limits.max_elements = max_elements;
     plan.limits.max_bytes = max_bytes;
     plan.limits.max_vlen_alloc_bytes = max_bytes;
     plan.expected_elements = elements;
@@ -463,7 +489,7 @@ std::string join_diagnostics(const std::vector<std::string> &notes) {
 } // namespace
 
 ObjectPreview make_value_preview(const core::TypeInfo &type, const core::SpaceInfo &space,
-                                 const core::DataRead &read, const BudgetConfig &config) {
+                                 const core::DataRead &read, const AppSettings &config) {
     if (read.state != ReadState::Success) {
         return make_state_preview(read.state, read.message);
     }
@@ -493,7 +519,7 @@ ObjectPreview make_value_preview(const core::TypeInfo &type, const core::SpaceIn
         }
         const DecodedString decoded = decode_string(data.strings[0], type);
         const std::string single = single_line_text(decoded.display);
-        const auto truncated = truncate_with_ellipsis(single, config.list_text_chars);
+        const auto truncated = truncate_with_ellipsis(single, config.display.list_text_chars);
         preview.kind = PreviewKind::Text;
         preview.text = truncated.text.empty() ? "（空字符串）" : truncated.text;
         preview.truncated = truncated.truncated;
@@ -520,7 +546,7 @@ ObjectPreview make_value_preview(const core::TypeInfo &type, const core::SpaceIn
         preview.kind = PreviewKind::NumericArray;
         if (!full_selection) compact_text += " …";
         const auto truncated = truncate_with_ellipsis(single_line_text(compact_text),
-                                                      std::max<size_t>(config.list_text_chars, 160));
+                                                      std::max<size_t>(config.display.list_text_chars, 160));
         preview.text = truncated.text;
         preview.truncated = truncated.truncated || !full_selection;
         preview.has_full_value = full_selection;
@@ -537,7 +563,7 @@ ObjectPreview make_value_preview(const core::TypeInfo &type, const core::SpaceIn
     std::string joined;
     std::string full_join;
     bool element_truncated = false;
-    const size_t per_element_chars = config.list_array_string_chars;
+    const size_t per_element_chars = config.display.list_array_string_chars;
     for (size_t i = 0; i < count; ++i) {
         const DecodedString decoded = decode_string(data.strings[i], type);
         const std::string diagnostics = decoded_string_diagnostics(decoded);
@@ -558,7 +584,7 @@ ObjectPreview make_value_preview(const core::TypeInfo &type, const core::SpaceIn
     preview.kind = PreviewKind::StringArray;
     if (!full_selection) joined += " …";
     const auto truncated = truncate_with_ellipsis(single_line_text(joined),
-                                                  std::max<size_t>(config.list_text_chars, 160));
+                                                  std::max<size_t>(config.display.list_text_chars, 160));
     preview.text = truncated.text;
     preview.truncated = truncated.truncated || element_truncated || !full_selection;
     preview.has_full_value = full_selection;

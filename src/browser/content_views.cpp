@@ -1,6 +1,7 @@
 #include "browser/content_views.hpp"
 
 #include "browser/attribute_ui.hpp"
+#include "browser/heatmap_ui.hpp"
 #include "browser/plot_ui.hpp"
 #include "browser/range_ui.hpp"
 #include "browser/theme.hpp"
@@ -77,9 +78,15 @@ void draw_dataset_view(app::App &app, doc::FileSession &session) {
     };
     const auto &plan = view->plan;
     const bool plot_supported = viewer::supports_plot_view(info);
+    const bool heatmap_supported = viewer::supports_heatmap_view(info);
     draw_dataset_view_mode_switch(app, session, *view);
     if (plot_supported && view->view_mode == viewer::DatasetViewMode::Curve) {
         draw_dataset_curve_view(app, session);
+        ImGui::PopID();
+        return;
+    }
+    if (heatmap_supported && view->view_mode == viewer::DatasetViewMode::Heatmap) {
+        draw_dataset_heatmap_view(app, session);
         ImGui::PopID();
         return;
     }

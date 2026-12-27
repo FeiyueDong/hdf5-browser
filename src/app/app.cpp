@@ -1,10 +1,12 @@
 #include "app/app.hpp"
 
 #include "browser/browser_ui.hpp"
+#include "browser/heatmap_ui.hpp"
 #include "browser/theme.hpp"
 #include "core/error.hpp"
 #include "platform/file_dialog.hpp"
 #include "platform/path.hpp"
+#include "platform/settings_file.hpp"
 
 #include <imgui.h>
 #include <imgui_impl_glfw.h>
@@ -165,9 +167,20 @@ bool App::init(const std::vector<std::string> &args) {
                      "\n仍可通过命令行参数或拖放文件打开 HDF5。");
     }
 
+    settings_path = platform::default_settings_path();
+    if (!settings_path.empty()) {
+        auto loaded = platform::load_app_settings(settings_path);
+        settings = loaded.settings;
+        if (!loaded.ok && !loaded.error.empty()) settings_load_error = loaded.error;
+    }
+    settings_draft = settings;
+
     status_message = "请打开 HDF5 文件（Ctrl+O），或将文件拖放到窗口";
     if (!args.empty()) {
         open_paths(args);
+    }
+    if (!settings_load_error.empty()) {
+        report_error("配置文件存在问题，已使用默认/有效值：\n" + settings_load_error);
     }
     return true;
 }
@@ -208,6 +221,7 @@ int App::run() {
     }
 
     sessions.clear();
+    browser::release_heatmap_texture(*this);
     ImGui_ImplOpenGL3_Shutdown();
     ImGui_ImplGlfw_Shutdown();
     ImPlot::DestroyContext();
@@ -266,7 +280,7 @@ bool App::open_paths(const std::vector<std::string> &paths, bool report_summary)
             ++switched;
             continue;
         }
-        auto result = doc::FileSession::open(lookup);
+        auto result = doc::FileSession::open(lookup, settings);
         if (!result.ok()) {
             errors.push_back(result.error());
             continue;
@@ -445,9 +459,27 @@ void App::close_attribute_dialog() {
     attribute_dialog.explicit_error.clear();
 }
 
+void App::request_settings_dialog() {
+    settings_open_requested = true;
+}
+
+void App::apply_settings_runtime(const viewer::AppSettings &new_settings) {
+    settings = viewer::normalize_settings(new_settings);
+    for (auto &session : sessions) {
+        if (session) session->apply_settings(settings);
+    }
+    plot_ui = PlotUiState{};
+    heatmap_draft = HeatmapUiDraft{};
+    heatmap_ui.key.clear();
+    heatmap_ui.fit_key.clear();
+    heatmap_ui.fit_pending = true;
+    range_draft.error.clear();
+    plot_draft.error.clear();
+}
+
 void App::process_keyboard_shortcuts() {
     ImGuiIO &io = ImGui::GetIO();
-    if (attribute_dialog.open || about_open) return;
+    if (attribute_dialog.open || about_open || settings_open) return;
     if (io.WantTextInput || path_edit_active) return;
 
     const bool ctrl = io.KeyCtrl && !io.KeyAlt && !io.KeySuper;
@@ -513,6 +545,10 @@ void App::process_keyboard_shortcuts() {
                 range_draft = RangeUiDraft{}; // dataset range may have reset to defaults
                 plot_draft = PlotUiDraft{};
                 plot_ui = PlotUiState{};
+                heatmap_draft = HeatmapUiDraft{};
+                heatmap_ui.key.clear();
+                heatmap_ui.fit_key.clear();
+                heatmap_ui.fit_pending = true;
                 set_status("已刷新：" + session->location().path);
             } else {
                 report_error("刷新失败：" + error);

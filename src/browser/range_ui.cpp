@@ -196,7 +196,12 @@ void draw_page_controls(app::App &app, doc::FileSession &session,
     }
 
     // Row: page size selection + totals.
-    const auto &options = viewer::page_size_options();
+    std::vector<uint64_t> options = viewer::page_size_options();
+    if (applied.page_size != 0 &&
+        std::find(options.begin(), options.end(), applied.page_size) == options.end()) {
+        options.push_back(applied.page_size);
+        std::sort(options.begin(), options.end());
+    }
     std::vector<std::string> option_text;
     option_text.reserve(options.size());
     size_t current_option = 0;

@@ -2,6 +2,7 @@
 
 #include "core/model.hpp"
 #include "document/session.hpp"
+#include "viewer/settings.hpp"
 
 #include <array>
 #include <memory>
@@ -61,6 +62,35 @@ struct PlotUiDraft {
     std::string error;
     std::array<char, kFieldSize> start{};
     std::array<char, kFieldSize> count{};
+    std::array<char, kFieldSize> series_start{};
+    std::array<char, kFieldSize> series_count{};
+    std::vector<std::array<char, kFieldSize>> fixed;
+};
+
+// Heatmap color input draft (keyed by session id + dataset path).
+struct HeatmapUiDraft {
+    static constexpr size_t kFieldSize = 64;
+    std::string key;
+    std::string error;
+    std::array<char, kFieldSize> color_min{};
+    std::array<char, kFieldSize> color_max{};
+};
+
+// Ephemeral OpenGL texture + ImPlot axis state for the active heatmap view.
+struct HeatmapUiState {
+    std::string key;
+    std::string fit_key;
+    unsigned int texture = 0;
+    std::string build_error;
+    bool fit_pending = true;
+    bool has_limits = false;
+    double x_min = 0.0;
+    double x_max = 1.0;
+    double y_min = 0.0;
+    double y_max = 1.0;
+    bool hover_valid = false;
+    double hover_x = 0.0;
+    double hover_y = 0.0;
 };
 
 // Ephemeral UI state for ImPlot axes/fit and hover readout (not persisted).
@@ -108,9 +138,18 @@ struct App {
     int filter_buffer_session_id = -1;
     std::string filter_buffer_synced;
 
+    // Runtime global settings (loaded/saved by App).
+    viewer::AppSettings settings = viewer::default_settings();
+    std::string settings_path;
+    std::string settings_load_error;
+
     // Dialogs.
     bool about_open_requested = false;
     bool about_open = false;
+    bool settings_open_requested = false;
+    bool settings_open = false;
+    viewer::AppSettings settings_draft = viewer::default_settings();
+    std::string settings_error;
     AttributeDialogState attribute_dialog;
 
     // Text view options (reset when the displayed text object changes).
@@ -128,9 +167,13 @@ struct App {
     // H03 range input draft (keyed by session id + dataset path).
     RangeUiDraft range_draft;
 
-    // H04-1 curve controls + ImPlot view state.
+    // H04-1/H04-2 curve controls + ImPlot view state.
     PlotUiDraft plot_draft;
     PlotUiState plot_ui;
+
+    // H04-2 heatmap color inputs, texture and ImPlot view state.
+    HeatmapUiDraft heatmap_draft;
+    HeatmapUiState heatmap_ui;
 
     // Drag & drop queue filled by the GLFW callback.
     std::vector<std::string> dropped_paths;
@@ -163,6 +206,9 @@ struct App {
 
     void request_attribute_dialog(const std::string &object_path, const std::string &attr_name);
     void close_attribute_dialog();
+
+    void request_settings_dialog();
+    void apply_settings_runtime(const viewer::AppSettings &new_settings);
 
     void process_keyboard_shortcuts();
 };

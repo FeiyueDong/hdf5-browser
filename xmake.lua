@@ -38,8 +38,8 @@ target("hdf5_browser_core")
     set_kind("static")
     add_includedirs("src", {public = true})
     add_packages("hdf5", {public = true})
-    add_files("src/core/*.cpp", "src/platform/path.cpp", "src/document/*.cpp",
-              "src/viewer/*.cpp")
+    add_files("src/core/*.cpp", "src/platform/path.cpp", "src/platform/settings_file.cpp",
+              "src/document/*.cpp", "src/viewer/*.cpp")
     -- Internal library, not an installed SDK.
     on_install(function () end)
     on_uninstall(function () end)

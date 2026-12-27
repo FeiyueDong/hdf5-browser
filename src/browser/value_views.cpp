@@ -47,8 +47,9 @@ void draw_text_body(app::App &app, app::TextViewState &state, const std::string 
         state = app::TextViewState{};
         state.key = key;
         state.json_checked = true;
+        const uint64_t json_limit = app.settings.resource.json_format_max_bytes;
         if (complete && !decoded.invalid_utf8 &&
-            decoded.logical.size() <= viewer::budgets().json_format_max_bytes) {
+            (json_limit == 0 || decoded.logical.size() <= json_limit)) {
             viewer::JsonFormatResult result = viewer::format_json(decoded.logical);
             state.json_valid = result.ok;
             if (result.ok) state.json_formatted_text = std::move(result.formatted);

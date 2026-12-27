@@ -30,28 +30,34 @@ ContentPlan failure_plan(ReadState state, std::string note) {
     return plan;
 }
 
-ContentPlan invalid_range_plan(const RangeViewState &state, std::string message) {
+ContentPlan invalid_range_plan(const RangeViewState &state, const AppSettings &cfg,
+                              std::string message) {
     ContentPlan plan;
     plan.presentation = ContentPresentation::NumericTable;
     plan.range_kind = state.kind;
     plan.pre_state = ReadState::InvalidRange;
     plan.note = "请求范围无效：" + std::move(message);
     plan.read_allowed = false;
-    plan.limits.max_elements = budgets().range_max_elements;
-    plan.limits.max_bytes = budgets().main_read_bytes;
+    plan.limits.max_elements = cfg.resource.max_read_elements;
+    plan.limits.max_bytes = cfg.resource.max_read_bytes;
     return plan;
 }
 
-ContentPlan over_budget_plan(const RangeViewState &state, std::string message) {
+ContentPlan over_budget_plan(const RangeViewState &state, const AppSettings &cfg,
+                             std::string message) {
     ContentPlan plan;
     plan.presentation = ContentPresentation::NumericTable;
     plan.range_kind = state.kind;
     plan.pre_state = ReadState::OverBudget;
     plan.note = "请求范围超过读取预算：" + std::move(message);
     plan.read_allowed = false;
-    plan.limits.max_elements = budgets().range_max_elements;
-    plan.limits.max_bytes = budgets().main_read_bytes;
+    plan.limits.max_elements = cfg.resource.max_read_elements;
+    plan.limits.max_bytes = cfg.resource.max_read_bytes;
     return plan;
+}
+
+std::string limit_text(uint64_t limit) {
+    return limit == 0 ? "不限" : format_count(limit);
 }
 
 bool selection_is_full(const SpaceInfo &space, const DataSelection &selection) {
@@ -87,23 +93,23 @@ bool supports_range_view(const core::DatasetInfo &info) {
     return true;
 }
 
-RangeViewState default_range_state(const core::DatasetInfo &info) {
+RangeViewState default_range_state(const core::DatasetInfo &info, const AppSettings &settings) {
     RangeViewState state;
     if (!supports_range_view(info)) return state;
-    const auto &cfg = budgets();
+    const auto &disp = settings.display;
     const auto &space = info.space;
     const int rank = space.rank;
     const auto &dims = space.dims;
     if (rank == 1) {
         state.kind = RangeViewKind::Page1D;
-        state.page_size = cfg.page_1d_default_elements;
+        state.page_size = disp.page_1d_default_elements;
         state.start = 0;
     } else if (rank == 2) {
         state.kind = RangeViewKind::Matrix2D;
         state.row_start = 0;
         state.col_start = 0;
-        state.row_count = std::min<uint64_t>(cfg.matrix_default_rows, dims[0]);
-        state.col_count = std::min<uint64_t>(cfg.matrix_default_cols, dims[1]);
+        state.row_count = std::min<uint64_t>(disp.matrix_default_rows, dims[0]);
+        state.col_count = std::min<uint64_t>(disp.matrix_default_cols, dims[1]);
     } else {
         state.kind = RangeViewKind::SliceND;
         state.rank = rank;
@@ -113,14 +119,17 @@ RangeViewState default_range_state(const core::DatasetInfo &info) {
         state.fixed.assign(static_cast<size_t>(rank), 0);
         state.row_start = 0;
         state.col_start = 0;
-        state.row_count = std::min<uint64_t>(cfg.matrix_default_rows, dims[state.y_axis]);
-        state.col_count = std::min<uint64_t>(cfg.matrix_default_cols, dims[state.x_axis]);
+        state.row_count = std::min<uint64_t>(disp.matrix_default_rows, dims[state.y_axis]);
+        state.col_count = std::min<uint64_t>(disp.matrix_default_cols, dims[state.x_axis]);
     }
     return state;
 }
 
-ContentPlan plan_dataset_range(const core::DatasetInfo &info, const RangeViewState &state) {
-    const auto &cfg = budgets();
+namespace {
+
+ContentPlan plan_dataset_range_impl(const core::DatasetInfo &info,
+                                    const RangeViewState &state, const AppSettings &cfg,
+                                    bool enforce_budget) {
     const auto &type = info.type;
     const auto &space = info.space;
 
@@ -159,15 +168,15 @@ ContentPlan plan_dataset_range(const core::DatasetInfo &info, const RangeViewSta
         rank == 1 ? RangeViewKind::Page1D
                   : (rank == 2 ? RangeViewKind::Matrix2D : RangeViewKind::SliceND);
     if (state.kind != expected_kind) {
-        return invalid_range_plan(state, "视图模式与数据秩不匹配。");
+        return invalid_range_plan(state, cfg, "视图模式与数据秩不匹配。");
     }
 
     ContentPlan plan;
     plan.presentation = ContentPresentation::NumericTable;
     plan.range_kind = state.kind;
-    plan.limits.max_elements = cfg.range_max_elements;
-    plan.limits.max_bytes = cfg.main_read_bytes;
-    plan.limits.max_vlen_alloc_bytes = cfg.main_vlen_alloc_bytes;
+    plan.limits.max_elements = cfg.resource.max_read_elements;
+    plan.limits.max_bytes = cfg.resource.max_read_bytes;
+    plan.limits.max_vlen_alloc_bytes = cfg.resource.max_vlen_alloc_bytes;
     plan.window.rank = rank;
     plan.window.shape = dims;
     plan.window.is_slice = (rank >= 3);
@@ -180,19 +189,20 @@ ContentPlan plan_dataset_range(const core::DatasetInfo &info, const RangeViewSta
             reason = "读取字节数计算溢出。";
             return false;
         }
-        if (cols > cfg.range_max_cols) {
+        if (!enforce_budget) return true;
+        if (budget_exceeded(cols, cfg.resource.max_view_cols)) {
             reason = "列数 " + std::to_string(cols) + " 超过二维视图列数上限 " +
-                     std::to_string(cfg.range_max_cols) + "。";
+                     limit_text(cfg.resource.max_view_cols) + "。";
             return false;
         }
-        if (elements > cfg.range_max_elements) {
+        if (budget_exceeded(elements, cfg.resource.max_read_elements)) {
             reason = "元素数 " + std::to_string(elements) + " 超过单次读取元素上限 " +
-                     std::to_string(cfg.range_max_elements) + "。";
+                     limit_text(cfg.resource.max_read_elements) + "。";
             return false;
         }
-        if (bytes > cfg.main_read_bytes) {
+        if (budget_exceeded(bytes, cfg.resource.max_read_bytes)) {
             reason = "需要 " + format_count(bytes) + " 字节，超过读取字节预算 " +
-                     format_count(cfg.main_read_bytes) + " 字节。";
+                     limit_text(cfg.resource.max_read_bytes) + " 字节。";
             return false;
         }
         return true;
@@ -203,10 +213,10 @@ ContentPlan plan_dataset_range(const core::DatasetInfo &info, const RangeViewSta
         const uint64_t page_size = state.page_size;
         const uint64_t start = state.start;
         if (page_size == 0) {
-            return invalid_range_plan(state, "每页元素数必须大于 0。");
+            return invalid_range_plan(state, cfg, "每页元素数必须大于 0。");
         }
         if (start >= total) {
-            return invalid_range_plan(state, "起始索引 " + std::to_string(start) +
+            return invalid_range_plan(state, cfg, "起始索引 " + std::to_string(start) +
                                                  " 超出范围 [0, " + std::to_string(total) +
                                                  ")（数据集大小为 " + std::to_string(total) +
                                                  "，最大有效索引为 " +
@@ -228,7 +238,7 @@ ContentPlan plan_dataset_range(const core::DatasetInfo &info, const RangeViewSta
         uint64_t bytes = 0;
         std::string reason;
         if (!check_budget(count, 1, bytes, reason)) {
-            ContentPlan failed = over_budget_plan(state, reason);
+            ContentPlan failed = over_budget_plan(state, cfg, reason);
             failed.window = plan.window;
             failed.selection = plan.selection;
             failed.expected_elements = plan.expected_elements;
@@ -245,15 +255,15 @@ ContentPlan plan_dataset_range(const core::DatasetInfo &info, const RangeViewSta
         const uint64_t col_start = state.col_start;
         const uint64_t row_count = state.row_count;
         const uint64_t col_count = state.col_count;
-        if (row_count == 0) return invalid_range_plan(state, "读取行数必须大于 0。");
-        if (col_count == 0) return invalid_range_plan(state, "读取列数必须大于 0。");
+        if (row_count == 0) return invalid_range_plan(state, cfg, "读取行数必须大于 0。");
+        if (col_count == 0) return invalid_range_plan(state, cfg, "读取列数必须大于 0。");
         if (row_start >= total_rows) {
-            return invalid_range_plan(state, "行起始索引 " + std::to_string(row_start) +
+            return invalid_range_plan(state, cfg, "行起始索引 " + std::to_string(row_start) +
                                                  " 超出范围 [0, " +
                                                  std::to_string(total_rows) + ")。");
         }
         if (col_start >= total_cols) {
-            return invalid_range_plan(state, "列起始索引 " + std::to_string(col_start) +
+            return invalid_range_plan(state, cfg, "列起始索引 " + std::to_string(col_start) +
                                                  " 超出范围 [0, " +
                                                  std::to_string(total_cols) + ")。");
         }
@@ -275,7 +285,7 @@ ContentPlan plan_dataset_range(const core::DatasetInfo &info, const RangeViewSta
             !selection_is_full(space, plan.selection);
         if (overflow) {
             ContentPlan failed = over_budget_plan(
-                state, "区域 " + std::to_string(actual_rows) + " × " +
+                state, cfg, "区域 " + std::to_string(actual_rows) + " × " +
                            std::to_string(actual_cols) + " 元素数计算溢出。");
             failed.window = plan.window;
             failed.selection = plan.selection;
@@ -286,7 +296,7 @@ ContentPlan plan_dataset_range(const core::DatasetInfo &info, const RangeViewSta
         uint64_t bytes = 0;
         std::string reason;
         if (!check_budget(elements, actual_cols, bytes, reason)) {
-            ContentPlan failed = over_budget_plan(state, reason);
+            ContentPlan failed = over_budget_plan(state, cfg, reason);
             failed.window = plan.window;
             failed.selection = plan.selection;
             failed.expected_elements = elements;
@@ -298,20 +308,20 @@ ContentPlan plan_dataset_range(const core::DatasetInfo &info, const RangeViewSta
 
     // Rank >= 3: arbitrary two-axis slice.
     if (state.rank != rank || state.shape.size() != static_cast<size_t>(rank)) {
-        return invalid_range_plan(state, "切片维度状态与 Dataset 形状不一致。");
+        return invalid_range_plan(state, cfg, "切片维度状态与 Dataset 形状不一致。");
     }
     for (int i = 0; i < rank; ++i) {
         if (state.shape[static_cast<size_t>(i)] != dims[static_cast<size_t>(i)]) {
-            return invalid_range_plan(state, "切片维度状态与 Dataset 形状不一致。");
+            return invalid_range_plan(state, cfg, "切片维度状态与 Dataset 形状不一致。");
         }
     }
     const int x_axis = state.x_axis;
     const int y_axis = state.y_axis;
     if (x_axis < 0 || x_axis >= rank || y_axis < 0 || y_axis >= rank || x_axis == y_axis) {
-        return invalid_range_plan(state, "横轴与纵轴必须是两个不同的有效维度编号。");
+        return invalid_range_plan(state, cfg, "横轴与纵轴必须是两个不同的有效维度编号。");
     }
     if (state.fixed.size() != static_cast<size_t>(rank)) {
-        return invalid_range_plan(state, "固定索引状态不完整。");
+        return invalid_range_plan(state, cfg, "固定索引状态不完整。");
     }
     for (int i = 0; i < rank; ++i) {
         if (static_cast<size_t>(i) == static_cast<size_t>(x_axis) ||
@@ -319,11 +329,11 @@ ContentPlan plan_dataset_range(const core::DatasetInfo &info, const RangeViewSta
             continue;
         }
         if (dims[static_cast<size_t>(i)] == 0) {
-            return invalid_range_plan(state, "维度 " + std::to_string(i) +
+            return invalid_range_plan(state, cfg, "维度 " + std::to_string(i) +
                                                  " 长度为 0，无法构造切片读取。");
         }
         if (state.fixed[static_cast<size_t>(i)] >= dims[static_cast<size_t>(i)]) {
-            return invalid_range_plan(state, "维度 " + std::to_string(i) + " 的固定索引 " +
+            return invalid_range_plan(state, cfg, "维度 " + std::to_string(i) + " 的固定索引 " +
                                                  std::to_string(state.fixed[static_cast<size_t>(i)]) +
                                                  " 超出范围 [0, " +
                                                  std::to_string(dims[static_cast<size_t>(i)]) +
@@ -333,17 +343,17 @@ ContentPlan plan_dataset_range(const core::DatasetInfo &info, const RangeViewSta
     const uint64_t total_cols = dims[static_cast<size_t>(x_axis)];
     const uint64_t total_rows = dims[static_cast<size_t>(y_axis)];
     if (total_cols == 0 || total_rows == 0) {
-        return invalid_range_plan(state, "切片轴对应维度长度为 0，无法读取。");
+        return invalid_range_plan(state, cfg, "切片轴对应维度长度为 0，无法读取。");
     }
-    if (state.col_count == 0) return invalid_range_plan(state, "读取列数必须大于 0。");
-    if (state.row_count == 0) return invalid_range_plan(state, "读取行数必须大于 0。");
+    if (state.col_count == 0) return invalid_range_plan(state, cfg, "读取列数必须大于 0。");
+    if (state.row_count == 0) return invalid_range_plan(state, cfg, "读取行数必须大于 0。");
     if (state.col_start >= total_cols) {
-        return invalid_range_plan(state, "横轴（Axis " + std::to_string(x_axis) + "）起始索引 " +
+        return invalid_range_plan(state, cfg, "横轴（Axis " + std::to_string(x_axis) + "）起始索引 " +
                                              std::to_string(state.col_start) + " 超出范围 [0, " +
                                              std::to_string(total_cols) + ")。");
     }
     if (state.row_start >= total_rows) {
-        return invalid_range_plan(state, "纵轴（Axis " + std::to_string(y_axis) + "）起始索引 " +
+        return invalid_range_plan(state, cfg, "纵轴（Axis " + std::to_string(y_axis) + "）起始索引 " +
                                              std::to_string(state.row_start) + " 超出范围 [0, " +
                                              std::to_string(total_rows) + ")。");
     }
@@ -379,7 +389,7 @@ ContentPlan plan_dataset_range(const core::DatasetInfo &info, const RangeViewSta
     plan.selection_is_partial = !selection_is_full(space, plan.selection);
     if (overflow) {
         ContentPlan failed = over_budget_plan(
-            state, "切片 " + std::to_string(actual_rows) + " × " +
+            state, cfg, "切片 " + std::to_string(actual_rows) + " × " +
                        std::to_string(actual_cols) + " 元素数计算溢出。");
         failed.window = plan.window;
         failed.selection = plan.selection;
@@ -390,7 +400,7 @@ ContentPlan plan_dataset_range(const core::DatasetInfo &info, const RangeViewSta
     uint64_t bytes = 0;
     std::string reason;
     if (!check_budget(elements, actual_cols, bytes, reason)) {
-        ContentPlan failed = over_budget_plan(state, reason);
+        ContentPlan failed = over_budget_plan(state, cfg, reason);
         failed.window = plan.window;
         failed.selection = plan.selection;
         failed.expected_elements = elements;
@@ -398,6 +408,18 @@ ContentPlan plan_dataset_range(const core::DatasetInfo &info, const RangeViewSta
         return failed;
     }
     return plan;
+}
+
+} // namespace
+
+ContentPlan plan_dataset_range(const core::DatasetInfo &info, const RangeViewState &state,
+                               const AppSettings &settings) {
+    return plan_dataset_range_impl(info, state, settings, true);
+}
+
+ContentPlan plan_heatmap_window(const core::DatasetInfo &info, const RangeViewState &state,
+                                const AppSettings &settings) {
+    return plan_dataset_range_impl(info, state, settings, false);
 }
 
 const std::vector<uint64_t> &page_size_options() {
@@ -460,7 +482,7 @@ AxisWindowNav axis_window_nav(uint64_t total, uint64_t start, uint64_t step) {
 }
 
 bool update_slice_axes(RangeViewState &state, const SpaceInfo &space, int new_x, int new_y,
-                       std::string &error) {
+                       std::string &error, const AppSettings &settings) {
     error.clear();
     if (space.space_class != SpaceClass::Simple || space.rank < 3 ||
         space.dims.size() != static_cast<size_t>(space.rank)) {
@@ -503,7 +525,7 @@ bool update_slice_axes(RangeViewState &state, const SpaceInfo &space, int new_x,
         }
     }
 
-    const auto &cfg = budgets();
+    const auto &cfg = settings;
     const uint64_t new_x_dim = dims[static_cast<size_t>(new_x)];
     const uint64_t new_y_dim = dims[static_cast<size_t>(new_y)];
     uint64_t col_start = 0;
@@ -513,11 +535,11 @@ bool update_slice_axes(RangeViewState &state, const SpaceInfo &space, int new_x,
         col_count = std::min<uint64_t>(state.col_count, new_x_dim - col_start);
         if (col_count == 0) {
             col_start = 0;
-            col_count = std::min<uint64_t>(cfg.matrix_default_cols, new_x_dim);
+            col_count = std::min<uint64_t>(cfg.display.matrix_default_cols, new_x_dim);
         }
     } else {
         col_start = 0;
-        col_count = std::min<uint64_t>(cfg.matrix_default_cols, new_x_dim);
+        col_count = std::min<uint64_t>(cfg.display.matrix_default_cols, new_x_dim);
     }
     uint64_t row_start = 0;
     uint64_t row_count = 0;
@@ -526,11 +548,11 @@ bool update_slice_axes(RangeViewState &state, const SpaceInfo &space, int new_x,
         row_count = std::min<uint64_t>(state.row_count, new_y_dim - row_start);
         if (row_count == 0) {
             row_start = 0;
-            row_count = std::min<uint64_t>(cfg.matrix_default_rows, new_y_dim);
+            row_count = std::min<uint64_t>(cfg.display.matrix_default_rows, new_y_dim);
         }
     } else {
         row_start = 0;
-        row_count = std::min<uint64_t>(cfg.matrix_default_rows, new_y_dim);
+        row_count = std::min<uint64_t>(cfg.display.matrix_default_rows, new_y_dim);
     }
 
     state.kind = RangeViewKind::SliceND;

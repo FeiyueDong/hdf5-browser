@@ -24,6 +24,11 @@ std::string canonical_file_path(const std::string &utf8_path);
 bool hdf5_file_path_candidates(const std::string &utf8_path,
                                std::vector<std::string> &candidates, std::string &error);
 
+// Default per-user settings file path (UTF-8). Uses XDG/HOME on Linux,
+// APPDATA/USERPROFILE on Windows and Application Support on macOS; no OS
+// directory is hard-coded outside this platform layer. Empty if unavailable.
+std::string default_settings_path();
+
 // Returns command line arguments as UTF-8 (including argv[0]). On Windows the
 // wide command line is converted strictly; conversion failure returns false
 // and an explicit error instead of a partially converted string.

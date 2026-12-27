@@ -3,6 +3,7 @@
 #include "core/file.hpp"
 #include "core/model.hpp"
 #include "viewer/content.hpp"
+#include "viewer/heatmap_view.hpp"
 #include "viewer/plot_view.hpp"
 #include "viewer/range_view.hpp"
 
@@ -65,6 +66,7 @@ struct AttributePreviewCacheEntry {
 
 struct DatasetViewState {
     std::shared_ptr<core::DatasetInfo> info;
+    bool plan_dirty = false;
     viewer::ContentPlan plan;
     viewer::RangeViewState range; // interactive range state (kind None when not applicable)
     bool read_attempted = false;
@@ -74,11 +76,19 @@ struct DatasetViewState {
     // separate bounded plot cache, not in the raw read cache.
     viewer::DatasetViewMode view_mode = viewer::DatasetViewMode::Table;
     viewer::PlotViewState plot_state;
+    viewer::HeatmapViewState heatmap;
 };
 
 struct PlotCacheEntry {
     std::string object_path;
     viewer::PlotData data;
+    uint64_t bytes = 0;
+    uint64_t stamp = 0;
+};
+
+struct HeatmapCacheEntry {
+    std::string object_path;
+    viewer::HeatmapData data;
     uint64_t bytes = 0;
     uint64_t stamp = 0;
 };
@@ -99,6 +109,9 @@ struct SessionStats {
     uint64_t plot_builds = 0;
     uint64_t plot_cache_hits = 0;
     uint64_t plot_cache_evictions = 0;
+    uint64_t heatmap_builds = 0;
+    uint64_t heatmap_cache_hits = 0;
+    uint64_t heatmap_cache_evictions = 0;
 };
 
 // Result of filtering and sorting a group listing. Pointers remain valid while
@@ -110,7 +123,8 @@ std::vector<const core::ObjectEntry *> filter_and_sort_entries(
 // location/history, selection, tree state, bounded caches and lazy previews.
 class FileSession {
 public:
-    static core::Result<std::unique_ptr<FileSession>> open(const std::string &path);
+    static core::Result<std::unique_ptr<FileSession>> open(
+        const std::string &path, const viewer::AppSettings &settings = viewer::default_settings());
 
     FileSession(FileSession &&) = delete;
     FileSession &operator=(FileSession &&) = delete;
@@ -122,6 +136,11 @@ public:
     const std::string &file_path() const { return file_path_; }
     const std::string &display_name() const { return display_name_; }
     const core::File &file() const { return *file_; }
+    const viewer::AppSettings &settings() const { return settings_; }
+    // Updates runtime budget/config, preserves local view state (ranges,
+    // matrices, directions, curve selections) and revalidates affected plans
+    // and caches.
+    void apply_settings(const viewer::AppSettings &settings);
 
     const Location &location() const { return location_; }
     const std::vector<HistoryEntry> &history() const { return history_; }
@@ -149,6 +168,9 @@ public:
     bool set_dataset_view_mode(viewer::DatasetViewMode mode, std::string &error);
     bool set_plot_view_state(const viewer::PlotViewState &requested, std::string &error);
     const viewer::PlotData *ensure_plot_data(std::string &error);
+
+    bool set_heatmap_view_state(const viewer::HeatmapViewState &requested, std::string &error);
+    const viewer::HeatmapData *ensure_heatmap_data(std::string &error);
 
     const SessionStats &stats() const { return stats_; }
     void reset_stats() { stats_ = SessionStats{}; }
@@ -206,10 +228,11 @@ public:
 
 private:
     FileSession(std::unique_ptr<core::File> file, std::string file_path,
-                std::string display_name, int id);
+                std::string display_name, int id, const viewer::AppSettings &settings);
 
     bool initialize(std::string &error);
     bool apply_location(const Location &location, const HistoryEntry *entry, std::string &error);
+    void revalidate_dataset_view(DatasetViewState &view, const std::string &path);
     bool commit_new_location(const Location &location, std::string &error);
     std::shared_ptr<DatasetViewState> prepare_dataset_view(
         const std::shared_ptr<core::DatasetInfo> &info, const std::string &path);
@@ -242,8 +265,18 @@ private:
                                        const core::DatasetInfo &info,
                                        const viewer::PlotViewState &state,
                                        const viewer::PlotPlan &plan);
+    const HeatmapCacheEntry &store_heatmap_cache(const std::string &key,
+                                                 const std::string &path,
+                                                 viewer::HeatmapData data);
+    void evict_heatmap_cache(const std::string &protected_key);
+    void invalidate_heatmap_caches_for_path(const std::string &path);
+    viewer::HeatmapData compute_heatmap_data(const std::string &path,
+                                             const core::DatasetInfo &info,
+                                             const viewer::RangeViewState &range,
+                                             const viewer::HeatmapPlan &plan);
 
     int id_ = 0;
+    viewer::AppSettings settings_;
     std::unique_ptr<core::File> file_;
     std::string file_path_;
     std::string display_name_;
@@ -264,7 +297,6 @@ private:
     std::list<std::string> listing_lru_;
     std::unordered_map<std::string, std::shared_ptr<DatasetViewState>> dataset_views_;
     std::list<std::string> dataset_view_lru_; // front = most recently used
-    static constexpr size_t kDatasetViewEntryLimit = 64;
 
     std::unordered_map<std::string, TreeNodeState> tree_nodes_;
     std::unordered_map<std::string, PreviewCacheEntry> preview_cache_;
@@ -276,15 +308,18 @@ private:
     std::unordered_map<std::string, ReadCacheEntry> read_cache_;
     uint64_t read_cache_bytes_ = 0;
     uint64_t read_cache_stamp_ = 0;
-    static constexpr uint64_t kReadCacheByteLimit = 24ull * 1024 * 1024;
-    static constexpr size_t kReadCacheEntryLimit = 128;
 
-    // Prepared plot data cache (separate from raw read cache and bounded).
+    // Prepared plot data cache (separate from raw read cache and bounded by
+    // PlotSettings).
     std::unordered_map<std::string, PlotCacheEntry> plot_cache_;
     uint64_t plot_cache_bytes_ = 0;
     uint64_t plot_cache_stamp_ = 0;
-    static constexpr uint64_t kPlotCacheByteLimit = 16ull * 1024 * 1024;
-    static constexpr size_t kPlotCacheEntryLimit = 24;
+
+    // Prepared heatmap data cache (separate from raw read cache and bounded
+    // by PlotSettings cache budgets).
+    std::unordered_map<std::string, HeatmapCacheEntry> heatmap_cache_;
+    uint64_t heatmap_cache_bytes_ = 0;
+    uint64_t heatmap_cache_stamp_ = 0;
 
     // Per-frame automatic preview budgets.
     int frame_auto_previews_ = 0;

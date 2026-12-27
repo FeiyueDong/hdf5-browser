@@ -280,6 +280,43 @@ def write_ranges(path: Path) -> None:
         f.create_dataset("slice_zero_dim", shape=(2, 0, 3), dtype=np.float32)
 
 
+def write_h04_2(path: Path) -> None:
+    """H04-2 multi-curve / heatmap samples."""
+    with h5py.File(path, "w") as f:
+        f.attrs["kind"] = "h04_2"
+
+        # Rank=2 matrix with NaN / +Inf / -Inf for curve/heatmap special values.
+        mat = np.array(
+            [
+                [1.0, 2.0, np.nan, 4.0],
+                [np.inf, -np.inf, 6.0, 7.0],
+                [8.0, 9.0, 10.0, 11.0],
+            ],
+            dtype=np.float32,
+        )
+        f.create_dataset("matrix_nan_inf_3x4_f32", data=mat)
+
+        # Multi-row narrow peaks for multi-curve / Min-Max checks.
+        peaks = np.zeros((4, 1000), dtype=np.float32)
+        peaks[0, 123] = 500.0
+        peaks[0, 777] = -450.0
+        peaks[1, 250] = 900.0
+        peaks[1, 900] = -700.0
+        peaks[2, 500] = 300.0
+        peaks[2, 999] = 650.0
+        peaks[3, 0] = -100.0
+        peaks[3, 400] = np.nan
+        peaks[3, 401] = np.inf
+        peaks[3, 650] = 275.0
+        peaks[3, 651] = -275.0
+        f.create_dataset(
+            "matrix_peaks_4x1000_f32",
+            data=peaks,
+            chunks=(1, 200),
+            compression="gzip",
+        )
+
+
 def write_plots(path: Path) -> None:
     """H04-1 curve view samples: small deterministic datasets for correctness."""
     with h5py.File(path, "w") as f:
@@ -470,6 +507,7 @@ def main() -> int:
     write_containers(samples_dir / "containers.h5")
     write_ranges(samples_dir / "ranges.h5")
     write_plots(samples_dir / "plots.h5")
+    write_h04_2(samples_dir / "h04_2.h5")
     generate_special(samples_dir)
     if args.large:
         write_large(ROOT / "tests" / "samples-large")

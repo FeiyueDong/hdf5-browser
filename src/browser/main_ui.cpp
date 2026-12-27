@@ -4,6 +4,7 @@
 #include "browser/content_views.hpp"
 #include "browser/group_view.hpp"
 #include "browser/preview_panel.hpp"
+#include "browser/settings_ui.hpp"
 #include "browser/theme.hpp"
 #include "browser/tree_panel.hpp"
 #include "browser/value_views.hpp"
@@ -47,6 +48,8 @@ void draw_menu_bar(App &app) {
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("视图")) {
+        if (ImGui::MenuItem("设置…")) app.request_settings_dialog();
+        ImGui::Separator();
         ImGui::MenuItem("显示导航树", nullptr, &app.show_tree);
         ImGui::MenuItem("显示预览面板", nullptr, &app.show_preview);
         ImGui::Separator();
@@ -609,8 +612,7 @@ void draw_workspace(App &app, doc::FileSession &session, float height) {
     }
 
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f, 8.0f));
-    ImGui::BeginChild("##center_panel", ImVec2(center, height), ImGuiChildFlags_Borders,
-                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    ImGui::BeginChild("##center_panel", ImVec2(center, height), ImGuiChildFlags_Borders);
     switch (session.location().kind) {
         case core::ObjectKind::Group: draw_group_view(app, session); break;
         case core::ObjectKind::Dataset: draw_dataset_view(app, session); break;
@@ -684,6 +686,7 @@ void draw_main_ui(App &app) {
 
     draw_about_dialog(app);
     draw_attribute_dialog(app);
+    draw_settings_dialog(app);
 }
 
 } // namespace h5b::browser

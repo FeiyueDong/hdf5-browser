@@ -847,7 +847,8 @@ struct VlenAllocContext {
     std::vector<std::pair<void *, size_t>> allocations;
 
     void *allocate(size_t size) {
-        if (size > std::numeric_limits<uint64_t>::max() - used || used + size > budget) {
+        if (size > std::numeric_limits<uint64_t>::max() - used ||
+            (budget != 0 && used + size > budget)) {
             exceeded = true;
             return nullptr;
         }
@@ -960,7 +961,7 @@ DataRead read_values(bool is_attribute, hid_t object_id, hid_t type_id, hid_t sp
     if (element_count == 0) {
         return DataRead::failure(ReadState::Empty, "读取范围为空（0 个元素）");
     }
-    if (element_count > limits.max_elements) {
+    if (limits.max_elements != 0 && element_count > limits.max_elements) {
         return DataRead::failure(ReadState::OverBudget,
                                  "读取元素数量 " + std::to_string(element_count) +
                                      " 超过单次上限 " + std::to_string(limits.max_elements));
@@ -983,7 +984,7 @@ DataRead read_values(bool is_attribute, hid_t object_id, hid_t type_id, hid_t sp
         if (!checked_mul_u64(element_count, static_cast<uint64_t>(ti.size), bytes)) {
             return DataRead::failure(ReadState::OverBudget, "读取数据字节数计算溢出");
         }
-        if (bytes > limits.max_bytes) {
+        if (limits.max_bytes != 0 && bytes > limits.max_bytes) {
             return DataRead::failure(
                 ReadState::OverBudget,
                 "读取数据需要 " + std::to_string(bytes) + " 字节，超过上限 " +
@@ -1226,7 +1227,7 @@ DataRead read_values(bool is_attribute, hid_t object_id, hid_t type_id, hid_t sp
         if (H5Dvlen_reclaim(mem_type.get(), space_id, H5P_DEFAULT, pointers.data()) < 0) {
             (void)take_hdf5_error();
         }
-        if (total_string_bytes > limits.max_bytes) {
+        if (limits.max_bytes != 0 && total_string_bytes > limits.max_bytes) {
             return DataRead::failure(
                 ReadState::OverBudget,
                 "属性文本内容合计 " + std::to_string(total_string_bytes) + " 字节，超过上限 " +

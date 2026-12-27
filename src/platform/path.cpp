@@ -1,6 +1,7 @@
 #include "platform/path.hpp"
 
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <system_error>
 
@@ -157,6 +158,46 @@ bool try_lossless_ansi_path(const std::wstring &wide, std::string &ansi) {
 
 } // namespace
 #endif
+
+std::string default_settings_path() {
+#if defined(_WIN32)
+    auto env_utf8 = [](const wchar_t *name) -> std::string {
+        const DWORD needed = GetEnvironmentVariableW(name, nullptr, 0);
+        if (needed == 0) return {};
+        std::wstring value(static_cast<size_t>(needed), L'\0');
+        const DWORD written = GetEnvironmentVariableW(name, value.data(), needed);
+        if (written == 0 || written >= needed) return {};
+        value.resize(static_cast<size_t>(written));
+        return path_to_utf8(std::filesystem::path(value));
+    };
+    std::string base = env_utf8(L"APPDATA");
+    if (base.empty()) base = env_utf8(L"LOCALAPPDATA");
+    if (base.empty()) {
+        const std::string profile = env_utf8(L"USERPROFILE");
+        if (profile.empty()) return {};
+        base = profile;
+    }
+    const auto joined = path_from_utf8(base) / "HDF5Browser" / "settings.conf";
+    return path_to_utf8(joined);
+#elif defined(__APPLE__)
+    const char *home = std::getenv("HOME");
+    if (!home || !*home) return {};
+    const auto joined = path_from_utf8(home) / "Library" / "Application Support" /
+                        "HDF5Browser" / "settings.conf";
+    return path_to_utf8(joined);
+#else
+    const char *xdg = std::getenv("XDG_CONFIG_HOME");
+    std::filesystem::path base;
+    if (xdg && *xdg) {
+        base = path_from_utf8(xdg);
+    } else {
+        const char *home = std::getenv("HOME");
+        if (!home || !*home) return {};
+        base = path_from_utf8(home) / ".config";
+    }
+    return path_to_utf8(base / "hdf5-browser" / "settings.conf");
+#endif
+}
 
 bool hdf5_file_path_candidates(const std::string &utf8_path,
                                std::vector<std::string> &candidates, std::string &error) {

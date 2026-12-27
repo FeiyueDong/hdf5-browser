@@ -4,10 +4,12 @@
 #include "platform/path.hpp"
 #include "viewer/content.hpp"
 #include "viewer/format.hpp"
+#include "viewer/heatmap_view.hpp"
 
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <filesystem>
 #include <limits>
 
@@ -137,7 +139,8 @@ std::vector<const core::ObjectEntry *> filter_and_sort_entries(
     return result;
 }
 
-core::Result<std::unique_ptr<FileSession>> FileSession::open(const std::string &path) {
+core::Result<std::unique_ptr<FileSession>> FileSession::open(
+    const std::string &path, const viewer::AppSettings &settings) {
     std::string canonical = platform::canonical_file_path(path);
     const std::string open_path = canonical.empty() ? path : canonical;
     auto opened = core::File::open_readonly(open_path);
@@ -153,7 +156,7 @@ core::Result<std::unique_ptr<FileSession>> FileSession::open(const std::string &
     }
     auto session = std::unique_ptr<FileSession>(
         new FileSession(std::make_unique<core::File>(opened.take()), open_path, display_name,
-                        next_session_id()));
+                        next_session_id(), settings));
     std::string error;
     if (!session->initialize(error)) {
         return core::Result<std::unique_ptr<FileSession>>::failure(error);
@@ -162,9 +165,9 @@ core::Result<std::unique_ptr<FileSession>> FileSession::open(const std::string &
 }
 
 FileSession::FileSession(std::unique_ptr<core::File> file, std::string file_path,
-                         std::string display_name, int id)
-    : id_(id), file_(std::move(file)), file_path_(std::move(file_path)),
-      display_name_(std::move(display_name)) {}
+                         std::string display_name, int id, const viewer::AppSettings &settings)
+    : id_(id), settings_(viewer::normalize_settings(settings)), file_(std::move(file)),
+      file_path_(std::move(file_path)), display_name_(std::move(display_name)) {}
 
 FileSession::~FileSession() = default;
 
@@ -188,6 +191,41 @@ bool FileSession::initialize(std::string &error) {
     return true;
 }
 
+void FileSession::apply_settings(const viewer::AppSettings &settings) {
+    settings_ = viewer::normalize_settings(settings);
+    // Budget-dependent caches are cleared; raw successful reads are also
+    // cleared to keep revalidation deterministic and avoid stale failures.
+    read_cache_.clear();
+    read_cache_bytes_ = 0;
+    read_cache_stamp_ = 0;
+    plot_cache_.clear();
+    plot_cache_bytes_ = 0;
+    plot_cache_stamp_ = 0;
+    heatmap_cache_.clear();
+    heatmap_cache_bytes_ = 0;
+    heatmap_cache_stamp_ = 0;
+    preview_cache_.clear();
+    attribute_preview_cache_.clear();
+    for (auto &item : dataset_views_) {
+        if (item.second) item.second->plan_dirty = true;
+    }
+    if (dataset_view_ && location_.kind == core::ObjectKind::Dataset) {
+        revalidate_dataset_view(*dataset_view_, location_.path);
+        // Refresh the preview cache entry based on the newly revalidated view.
+        if (current_listing_) {
+            for (const auto &entry : current_listing_->entries) {
+                if (entry.path == location_.path &&
+                    entry.kind == core::ObjectKind::Dataset) {
+                    put_preview_cache(entry.path,
+                                      build_preview_for_entry(entry, true));
+                    break;
+                }
+            }
+        }
+        evict_dataset_views(location_.path);
+    }
+}
+
 bool FileSession::can_go_up() const {
     return !(location_.kind == core::ObjectKind::Group && location_.path == "/");
 }
@@ -197,7 +235,8 @@ void FileSession::put_listing_cache(const std::string &path,
     listing_cache_[path] = listing;
     listing_lru_.remove(path);
     listing_lru_.push_front(path);
-    while (listing_lru_.size() > 48) {
+    const uint64_t listing_limit = settings_.resource.listing_cache_entries;
+    while (listing_limit != 0 && listing_lru_.size() > listing_limit) {
         auto victim = listing_lru_.end();
         for (auto it = listing_lru_.rbegin(); it != listing_lru_.rend(); ++it) {
             if (*it == location_.path || *it == "/") continue;
@@ -251,7 +290,8 @@ void FileSession::erase_dataset_view(const std::string &path) {
 }
 
 void FileSession::evict_dataset_views(const std::string &protected_path) {
-    while (dataset_views_.size() > kDatasetViewEntryLimit) {
+    const uint64_t view_limit = settings_.resource.view_state_cache_entries;
+    while (view_limit != 0 && dataset_views_.size() > view_limit) {
         auto victim = dataset_view_lru_.end();
         for (auto it = dataset_view_lru_.rbegin(); it != dataset_view_lru_.rend(); ++it) {
             if (*it == protected_path || *it == location_.path) continue;
@@ -265,11 +305,45 @@ void FileSession::evict_dataset_views(const std::string &protected_path) {
     }
 }
 
+void FileSession::revalidate_dataset_view(DatasetViewState &view, const std::string &path) {
+    view.plan_dirty = false;
+    view.read_attempted = false;
+    view.read = core::DataRead{};
+    view.error.clear();
+    if (!view.info) {
+        view.plan = viewer::ContentPlan{};
+        return;
+    }
+    if (view.view_mode == viewer::DatasetViewMode::Heatmap &&
+        viewer::supports_heatmap_view(*view.info)) {
+        view.plan = viewer::plan_heatmap_window(*view.info, view.range, settings_);
+        return;
+    }
+    if (view.range.kind != viewer::RangeViewKind::None) {
+        view.plan = viewer::plan_dataset_range(*view.info, view.range, settings_);
+    } else {
+        view.plan = viewer::plan_dataset_content(*view.info, settings_);
+    }
+    if (view.plan.pre_state == core::ReadState::Success && view.plan.read_allowed) {
+        const ReadCacheEntry &cached =
+            read_dataset_cached(path, view.plan.selection, view.plan.limits);
+        view.read_attempted = true;
+        if (cached.result_ok) {
+            view.read = cached.read;
+        } else {
+            view.error = cached.error;
+        }
+    }
+}
+
 std::shared_ptr<DatasetViewState> FileSession::prepare_dataset_view(
     const std::shared_ptr<core::DatasetInfo> &info, const std::string &path) {
     if (info) {
         const auto cached = dataset_views_.find(path);
         if (cached != dataset_views_.end()) {
+            if (cached->second && cached->second->plan_dirty) {
+                revalidate_dataset_view(*cached->second, path);
+            }
             touch_dataset_view_lru(path);
             return cached->second;
         }
@@ -277,22 +351,11 @@ std::shared_ptr<DatasetViewState> FileSession::prepare_dataset_view(
     auto view = std::make_shared<DatasetViewState>();
     view->info = info;
     if (!info) return view;
-    view->range = viewer::default_range_state(*info);
-    if (view->range.kind != viewer::RangeViewKind::None) {
-        view->plan = viewer::plan_dataset_range(*info, view->range);
-    } else {
-        view->plan = viewer::plan_dataset_content(*info);
-    }
-    if (view->plan.read_allowed) {
-        const ReadCacheEntry &cached =
-            read_dataset_cached(path, view->plan.selection, view->plan.limits);
-        view->read_attempted = true;
-        if (cached.result_ok) {
-            view->read = cached.read;
-        } else {
-            view->error = cached.error;
-        }
-    }
+    view->range = viewer::default_range_state(*info, settings_);
+    view->plot_state = viewer::default_plot_state(*info);
+    view->heatmap = viewer::default_heatmap_state();
+    view->plan_dirty = true;
+    revalidate_dataset_view(*view, path);
     // Once the main view has read a scalar / text / small fully selected
     // value, refresh the cached preview so the preview panel and Group list
     // reflect the actual main-view result. Range views keep their compact
@@ -302,7 +365,8 @@ std::shared_ptr<DatasetViewState> FileSession::prepare_dataset_view(
         (view->plan.presentation == viewer::ContentPresentation::Scalar ||
          view->plan.presentation == viewer::ContentPresentation::Text ||
          (!view->plan.selection_is_partial &&
-          view->plan.expected_elements <= viewer::budgets().list_elements))) {
+          !viewer::budget_exceeded(view->plan.expected_elements,
+                                   settings_.resource.list_elements)))) {
         viewer::ObjectPreview refreshed;
         if (!view->error.empty()) {
             refreshed = viewer::make_state_preview(viewer::PreviewKind::Error, "读取失败",
@@ -310,7 +374,8 @@ std::shared_ptr<DatasetViewState> FileSession::prepare_dataset_view(
         } else if (view->read.state != core::ReadState::Success) {
             refreshed = viewer::make_state_preview(view->read.state, view->read.message);
         } else {
-            refreshed = viewer::make_value_preview(info->type, info->space, view->read);
+            refreshed = viewer::make_value_preview(info->type, info->space, view->read,
+                                                   settings_);
         }
         put_preview_cache(path, refreshed);
     }
@@ -502,6 +567,7 @@ void FileSession::invalidate_object_caches(const std::string &path) {
     }
     erase_dataset_view(path);
     invalidate_plot_caches_for_path(path);
+    invalidate_heatmap_caches_for_path(path);
     invalidate_attribute_caches(path);
 }
 
@@ -573,6 +639,16 @@ void FileSession::invalidate_group_refresh(const std::string &root) {
                                     ? plot_cache_bytes_ - it->second.bytes
                                     : 0;
             it = plot_cache_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = heatmap_cache_.begin(); it != heatmap_cache_.end();) {
+        if (path_in_scope(it->second.object_path, root, true)) {
+            heatmap_cache_bytes_ = heatmap_cache_bytes_ >= it->second.bytes
+                                       ? heatmap_cache_bytes_ - it->second.bytes
+                                       : 0;
+            it = heatmap_cache_.erase(it);
         } else {
             ++it;
         }
@@ -663,7 +739,11 @@ bool FileSession::set_dataset_range(const viewer::RangeViewState &requested,
         return false;
     }
     DatasetViewState &view = *dataset_view_;
-    viewer::ContentPlan plan = viewer::plan_dataset_range(*view.info, requested);
+    const bool heatmap_mode = view.view_mode == viewer::DatasetViewMode::Heatmap &&
+                              viewer::supports_heatmap_view(*view.info);
+    viewer::ContentPlan plan = heatmap_mode
+                                   ? viewer::plan_heatmap_window(*view.info, requested, settings_)
+                                   : viewer::plan_dataset_range(*view.info, requested, settings_);
     view.range = requested;
     view.plan = std::move(plan);
     view.read_attempted = false;
@@ -673,7 +753,7 @@ bool FileSession::set_dataset_range(const viewer::RangeViewState &requested,
         error = view.plan.note;
         return false;
     }
-    if (view.plan.read_allowed) {
+    if (!heatmap_mode && view.plan.read_allowed) {
         const ReadCacheEntry &cached =
             read_dataset_cached(location_.path, view.plan.selection, view.plan.limits);
         view.read_attempted = true;
@@ -700,11 +780,21 @@ bool FileSession::set_dataset_view_mode(viewer::DatasetViewMode mode, std::strin
         error = "当前未打开 Dataset，无法切换表格/曲线视图。";
         return false;
     }
-    if (mode == viewer::DatasetViewMode::Curve && !viewer::supports_plot_view(*dataset_view_->info)) {
-        error = "当前 Dataset 不支持曲线视图（仅 Rank = 1 的标准数值 Dataset 支持）。";
+    if (mode == viewer::DatasetViewMode::Curve &&
+        !viewer::supports_plot_view(*dataset_view_->info)) {
+        error = "当前 Dataset 不支持曲线视图（仅标准数值 Dataset 支持）。";
+        return false;
+    }
+    if (mode == viewer::DatasetViewMode::Heatmap &&
+        !viewer::supports_heatmap_view(*dataset_view_->info)) {
+        error = "当前 Dataset 不支持热图视图（仅 Rank >= 2 的标准数值 Dataset 支持）。";
         return false;
     }
     dataset_view_->view_mode = mode;
+    if (mode == viewer::DatasetViewMode::Table ||
+        mode == viewer::DatasetViewMode::Heatmap) {
+        revalidate_dataset_view(*dataset_view_, location_.path);
+    }
     return true;
 }
 
@@ -717,7 +807,7 @@ bool FileSession::set_plot_view_state(const viewer::PlotViewState &requested,
     }
     DatasetViewState &view = *dataset_view_;
     view.plot_state = requested;
-    const viewer::PlotPlan plan = viewer::plan_plot_data(*view.info, requested);
+    const viewer::PlotPlan plan = viewer::plan_plot_data(*view.info, requested, settings_);
     if (plan.state != core::ReadState::Success) {
         error = plan.message.empty() ? "曲线请求无效。" : plan.message;
         return false;
@@ -734,7 +824,8 @@ const viewer::PlotData *FileSession::ensure_plot_data(std::string &error) {
     const DatasetViewState &view = *dataset_view_;
     const std::string key =
         "PL|" + std::to_string(location_.path.size()) + ':' + location_.path + '|' +
-        viewer::plot_state_signature(view.plot_state);
+        viewer::plot_state_signature(view.plot_state) + '|' +
+        viewer::settings_signature(settings_);
     if (auto hit = plot_cache_.find(key); hit != plot_cache_.end()) {
         ++stats_.plot_cache_hits;
         hit->second.stamp = ++plot_cache_stamp_;
@@ -746,7 +837,7 @@ const viewer::PlotData *FileSession::ensure_plot_data(std::string &error) {
     }
 
     const viewer::PlotPlan plan =
-        viewer::plan_plot_data(*view.info, view.plot_state);
+        viewer::plan_plot_data(*view.info, view.plot_state, settings_);
     ++stats_.plot_builds;
     viewer::PlotData data;
     if (plan.state != core::ReadState::Success) {
@@ -781,11 +872,27 @@ viewer::PlotData FileSession::compute_plot_data(const std::string &path,
     };
     const auto total_start = Clock::now();
 
+    viewer::PlotData data_base;
+    data_base.minmax = plan.minmax;
+    data_base.kind = plan.kind;
+    data_base.rank = plan.rank;
+    data_base.x_axis = plan.x_axis;
+    data_base.series_axis = plan.series_axis;
+    data_base.shape = plan.shape;
+    data_base.fixed = plan.fixed;
+    data_base.source_start = plan.source_start;
+    data_base.source_count = plan.source_count;
+    data_base.range_full = plan.range_full;
+    data_base.series_total = plan.series_total;
+    data_base.series_start = plan.series_start;
+    data_base.series_count = plan.series_count;
+    data_base.plot_budget = plan.plot_budget;
+
     core::ReadLimits limits;
-    const auto &cfg = viewer::budgets();
-    limits.max_elements = cfg.range_max_elements;
-    limits.max_bytes = cfg.main_read_bytes;
-    limits.max_vlen_alloc_bytes = cfg.main_vlen_alloc_bytes;
+    const auto &res = settings_.resource;
+    limits.max_elements = res.max_read_elements;
+    limits.max_bytes = res.max_read_bytes;
+    limits.max_vlen_alloc_bytes = res.max_vlen_alloc_bytes;
     limits.allow_vlen = false;
     limits.allow_unbounded_vlen = false;
 
@@ -797,10 +904,30 @@ viewer::PlotData FileSession::compute_plot_data(const std::string &path,
     uint64_t offset = 0;
     while (offset < plan.source_count) {
         const uint64_t remaining = plan.source_count - offset;
-        const uint64_t chunk = std::min(plan.chunk_elements, remaining);
+        const uint64_t chunk = plan.chunk_elements == 0
+                                   ? remaining
+                                   : std::min(plan.chunk_elements, remaining);
         core::DataSelection selection;
-        selection.start = {plan.source_start + offset};
-        selection.count = {chunk};
+        if (plan.rank == 1) {
+            selection.start = {plan.source_start + offset};
+            selection.count = {chunk};
+        } else {
+            selection.start.assign(static_cast<size_t>(plan.rank), 0);
+            selection.count.assign(static_cast<size_t>(plan.rank), 1);
+            for (int i = 0; i < plan.rank; ++i) {
+                const size_t k = static_cast<size_t>(i);
+                if (i == plan.x_axis) {
+                    selection.start[k] = plan.source_start + offset;
+                    selection.count[k] = chunk;
+                } else if (i == plan.series_axis) {
+                    selection.start[k] = plan.series_start;
+                    selection.count[k] = plan.series_count;
+                } else {
+                    selection.start[k] = plan.fixed[k];
+                    selection.count[k] = 1;
+                }
+            }
+        }
         const uint64_t exec_before = stats_.dataset_read_executions;
         const auto read_start = Clock::now();
         const ReadCacheEntry &cached = read_dataset_cached(path, selection, limits);
@@ -809,13 +936,7 @@ viewer::PlotData FileSession::compute_plot_data(const std::string &path,
         ++read_chunks;
         read_executions += stats_.dataset_read_executions - exec_before;
 
-        viewer::PlotData failed;
-        failed.minmax = plan.minmax;
-        failed.kind = plan.kind;
-        failed.source_start = plan.source_start;
-        failed.source_count = plan.source_count;
-        failed.range_full = plan.range_full;
-        failed.plot_budget = plan.plot_budget;
+        viewer::PlotData failed = data_base;
         failed.read_chunks = read_chunks;
         failed.read_executions = read_executions;
         failed.read_ms = read_ms;
@@ -834,7 +955,7 @@ viewer::PlotData FileSession::compute_plot_data(const std::string &path,
         }
         const auto process_start = Clock::now();
         std::string feed_error;
-        if (!builder.feed(cached.read.data, feed_error)) {
+        if (!builder.feed_chunk(cached.read.data, chunk, feed_error)) {
             failed.state = core::ReadState::Error;
             failed.message = feed_error.empty() ? "处理曲线数据块失败。" : feed_error;
             return failed;
@@ -845,6 +966,198 @@ viewer::PlotData FileSession::compute_plot_data(const std::string &path,
     }
 
     viewer::PlotData built = builder.finish();
+    built.read_chunks = read_chunks;
+    built.read_executions = read_executions;
+    built.read_ms = read_ms;
+    built.process_ms = process_ms;
+    built.total_ms = elapsed_ms(total_start, Clock::now());
+    return built;
+}
+
+bool FileSession::set_heatmap_view_state(const viewer::HeatmapViewState &requested,
+                                         std::string &error) {
+    error.clear();
+    if (location_.kind != core::ObjectKind::Dataset || !dataset_view_ || !dataset_view_->info) {
+        error = "当前未打开 Dataset，无法设置热图选项。";
+        return false;
+    }
+    if (!viewer::is_valid_heatmap_colormap(requested.colormap)) {
+        error = "不支持的热图色标编号。";
+        return false;
+    }
+    if (!requested.auto_color_range) {
+        if (!std::isfinite(requested.color_min) || !std::isfinite(requested.color_max)) {
+            error = "手动颜色范围必须为有限数值。";
+            return false;
+        }
+        if (requested.color_min >= requested.color_max) {
+            error = "手动颜色范围最小值必须小于最大值。";
+            return false;
+        }
+    }
+    dataset_view_->heatmap = requested;
+    return true;
+}
+
+const viewer::HeatmapData *FileSession::ensure_heatmap_data(std::string &error) {
+    error.clear();
+    if (location_.kind != core::ObjectKind::Dataset || !dataset_view_ || !dataset_view_->info) {
+        error = "当前未打开 Dataset，无法准备热图数据。";
+        return nullptr;
+    }
+    const DatasetViewState &view = *dataset_view_;
+    const std::string key =
+        "HM|" + std::to_string(location_.path.size()) + ':' + location_.path + '|' +
+        viewer::heatmap_range_signature(view.range) + '|' +
+        viewer::settings_signature(settings_);
+    if (auto hit = heatmap_cache_.find(key); hit != heatmap_cache_.end()) {
+        ++stats_.heatmap_cache_hits;
+        hit->second.stamp = ++heatmap_cache_stamp_;
+        const viewer::HeatmapData &data = hit->second.data;
+        if (data.state != core::ReadState::Success) {
+            error = data.message.empty() ? "无法准备热图数据。" : data.message;
+        }
+        return &data;
+    }
+    const viewer::HeatmapPlan plan =
+        viewer::plan_heatmap_data(*view.info, view.range, settings_);
+    ++stats_.heatmap_builds;
+    viewer::HeatmapData data;
+    if (plan.state != core::ReadState::Success) {
+        data.state = plan.state;
+        data.message = plan.message;
+        data.kind = plan.kind;
+        data.rank = plan.rank;
+        data.x_axis = plan.x_axis;
+        data.y_axis = plan.y_axis;
+        data.shape = plan.shape;
+        data.fixed = plan.fixed;
+        data.row_start = plan.row_start;
+        data.row_count = plan.row_count;
+        data.total_rows = plan.total_rows;
+        data.col_start = plan.col_start;
+        data.col_count = plan.col_count;
+        data.total_cols = plan.total_cols;
+        data.display_rows = plan.display_rows;
+        data.display_cols = plan.display_cols;
+        data.source_cells = plan.source_cells;
+    } else {
+        try {
+            data = compute_heatmap_data(location_.path, *view.info, view.range, plan);
+        } catch (const std::bad_alloc &) {
+            data.state = core::ReadState::Error;
+            data.message = "热图数据准备内存分配失败。";
+        }
+    }
+    const HeatmapCacheEntry &stored =
+        store_heatmap_cache(key, location_.path, std::move(data));
+    const viewer::HeatmapData &result = stored.data;
+    if (result.state != core::ReadState::Success) {
+        error = result.message.empty() ? "无法准备热图数据。" : result.message;
+    }
+    return &result;
+}
+
+viewer::HeatmapData FileSession::compute_heatmap_data(const std::string &path,
+                                                      const core::DatasetInfo &info,
+                                                      const viewer::RangeViewState &range,
+                                                      const viewer::HeatmapPlan &plan) {
+    (void)info;
+    (void)range;
+    using Clock = std::chrono::steady_clock;
+    auto elapsed_ms = [](Clock::time_point a, Clock::time_point b) {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    const auto total_start = Clock::now();
+    viewer::HeatmapData base;
+    base.kind = plan.kind;
+    base.rank = plan.rank;
+    base.x_axis = plan.x_axis;
+    base.y_axis = plan.y_axis;
+    base.shape = plan.shape;
+    base.fixed = plan.fixed;
+    base.row_start = plan.row_start;
+    base.row_count = plan.row_count;
+    base.total_rows = plan.total_rows;
+    base.col_start = plan.col_start;
+    base.col_count = plan.col_count;
+    base.total_cols = plan.total_cols;
+    base.display_rows = plan.display_rows;
+    base.display_cols = plan.display_cols;
+    base.source_cells = plan.source_cells;
+
+    core::ReadLimits limits;
+    const auto &res = settings_.resource;
+    limits.max_elements = res.max_read_elements;
+    limits.max_bytes = res.max_read_bytes;
+    limits.max_vlen_alloc_bytes = res.max_vlen_alloc_bytes;
+    limits.allow_vlen = false;
+    limits.allow_unbounded_vlen = false;
+
+    viewer::HeatmapDataBuilder builder(plan, plan.kind);
+    uint64_t read_chunks = 0;
+    uint64_t read_executions = 0;
+    double read_ms = 0.0;
+    double process_ms = 0.0;
+    const uint64_t tile_rows = std::max<uint64_t>(1, plan.tile_rows);
+    const uint64_t tile_cols = std::max<uint64_t>(1, plan.tile_cols);
+    for (uint64_t ro = 0; ro < plan.row_count; ro += tile_rows) {
+        const uint64_t tr = std::min(tile_rows, plan.row_count - ro);
+        for (uint64_t co = 0; co < plan.col_count; co += tile_cols) {
+            const uint64_t tc = std::min(tile_cols, plan.col_count - co);
+            core::DataSelection selection;
+            selection.start.assign(static_cast<size_t>(plan.rank), 0);
+            selection.count.assign(static_cast<size_t>(plan.rank), 1);
+            for (int i = 0; i < plan.rank; ++i) {
+                const size_t k = static_cast<size_t>(i);
+                if (i == plan.x_axis) {
+                    selection.start[k] = plan.col_start + co;
+                    selection.count[k] = tc;
+                } else if (i == plan.y_axis) {
+                    selection.start[k] = plan.row_start + ro;
+                    selection.count[k] = tr;
+                } else {
+                    selection.start[k] = k < plan.fixed.size() ? plan.fixed[k] : 0;
+                    selection.count[k] = 1;
+                }
+            }
+            const uint64_t exec_before = stats_.dataset_read_executions;
+            const auto read_start = Clock::now();
+            const ReadCacheEntry &cached = read_dataset_cached(path, selection, limits);
+            const auto read_end = Clock::now();
+            read_ms += elapsed_ms(read_start, read_end);
+            ++read_chunks;
+            read_executions += stats_.dataset_read_executions - exec_before;
+
+            viewer::HeatmapData failed = base;
+            failed.read_chunks = read_chunks;
+            failed.read_executions = read_executions;
+            failed.read_ms = read_ms;
+            failed.process_ms = process_ms;
+            failed.total_ms = elapsed_ms(total_start, Clock::now());
+            if (!cached.result_ok) {
+                failed.state = core::ReadState::Error;
+                failed.message = cached.error.empty() ? "读取热图数据失败。" : cached.error;
+                return failed;
+            }
+            if (cached.read.state != core::ReadState::Success) {
+                failed.state = cached.read.state;
+                failed.message = cached.read.message.empty() ? "读取热图数据失败。"
+                                                             : cached.read.message;
+                return failed;
+            }
+            const auto process_start = Clock::now();
+            std::string feed_error;
+            if (!builder.feed_chunk(cached.read.data, ro, co, tr, tc, feed_error)) {
+                failed.state = core::ReadState::Error;
+                failed.message = feed_error.empty() ? "处理热图数据块失败。" : feed_error;
+                return failed;
+            }
+            const auto process_end = Clock::now();
+            process_ms += elapsed_ms(process_start, process_end);
+        }
+    }
+    viewer::HeatmapData built = builder.finish();
     built.read_chunks = read_chunks;
     built.read_executions = read_executions;
     built.read_ms = read_ms;
@@ -964,16 +1277,21 @@ void FileSession::begin_ui_frame() {
 
 void FileSession::put_preview_cache(const std::string &path,
                                     const viewer::ObjectPreview &preview) {
-    if (preview_cache_.size() > 2048) preview_cache_.clear();
+    const uint64_t limit = settings_.resource.preview_cache_entries;
+    if (limit != 0 && preview_cache_.size() >= limit) preview_cache_.clear();
     preview_cache_[preview_cache_key(path)] = PreviewCacheEntry{path, preview};
 }
 
 bool FileSession::can_spend_auto_preview_bytes(uint64_t estimate) const {
-    const auto &cfg = viewer::budgets();
-    if (frame_auto_previews_ >= cfg.auto_preview_objects_per_frame) return false;
+    const auto &res = settings_.resource;
+    const uint64_t object_limit = res.auto_preview_objects_per_frame;
+    if (object_limit != 0 && static_cast<uint64_t>(frame_auto_previews_) >= object_limit)
+        return false;
     if (frame_auto_previews_ == 0) return true;
-    if (estimate > cfg.auto_preview_bytes_per_frame) return false;
-    return frame_auto_preview_bytes_ + estimate <= cfg.auto_preview_bytes_per_frame;
+    const uint64_t byte_limit = res.auto_preview_bytes_per_frame;
+    if (byte_limit == 0) return true;
+    if (estimate > byte_limit) return false;
+    return frame_auto_preview_bytes_ + estimate <= byte_limit;
 }
 
 void FileSession::spend_auto_preview(uint64_t bytes) {
@@ -982,11 +1300,15 @@ void FileSession::spend_auto_preview(uint64_t bytes) {
 }
 
 bool FileSession::can_spend_auto_attribute_bytes(uint64_t estimate) const {
-    const auto &cfg = viewer::budgets();
-    if (frame_auto_attributes_ >= cfg.auto_attribute_reads_per_frame) return false;
+    const auto &res = settings_.resource;
+    const uint64_t read_limit = res.auto_attribute_reads_per_frame;
+    if (read_limit != 0 && static_cast<uint64_t>(frame_auto_attributes_) >= read_limit)
+        return false;
     if (frame_auto_attributes_ == 0) return true;
-    if (estimate > cfg.auto_attribute_bytes_per_frame) return false;
-    return frame_auto_attribute_bytes_ + estimate <= cfg.auto_attribute_bytes_per_frame;
+    const uint64_t byte_limit = res.auto_attribute_bytes_per_frame;
+    if (byte_limit == 0) return true;
+    if (estimate > byte_limit) return false;
+    return frame_auto_attribute_bytes_ + estimate <= byte_limit;
 }
 
 void FileSession::spend_auto_attribute(uint64_t bytes) {
@@ -1000,7 +1322,7 @@ viewer::ObjectPreview FileSession::compute_dataset_preview(
     if (!info) {
         return make_state_preview(PreviewKind::Error, "缺少 Dataset 元数据", path, true);
     }
-    const ContentPlan plan = plan_dataset_preview(*info);
+    const ContentPlan plan = plan_dataset_preview(*info, settings_);
     if (plan.pre_state != core::ReadState::Success) {
         return make_state_preview(plan.pre_state, plan.note);
     }
@@ -1017,7 +1339,9 @@ viewer::ObjectPreview FileSession::compute_dataset_preview(
     } else {
         estimate = plan.expected_elements * 1024;
     }
-    estimate = std::min<uint64_t>(estimate, budgets().list_vlen_alloc_bytes);
+    if (settings_.resource.list_vlen_alloc_bytes != 0) {
+        estimate = std::min<uint64_t>(estimate, settings_.resource.list_vlen_alloc_bytes);
+    }
 
     if (!on_demand && !can_spend_auto_preview_bytes(estimate)) {
         return make_pending_preview();
@@ -1189,7 +1513,7 @@ viewer::ObjectPreview FileSession::attribute_preview(const std::string &object_p
     const auto it = attribute_preview_cache_.find(key);
     if (it != attribute_preview_cache_.end()) return it->second.preview;
 
-    const ContentPlan plan = plan_attribute_content(attr, false);
+    const ContentPlan plan = plan_attribute_content(attr, false, settings_);
     if (plan.pre_state != core::ReadState::Success) {
         ObjectPreview preview = make_state_preview(plan.pre_state, plan.note);
         attribute_preview_cache_[key] = AttributePreviewCacheEntry{object_path, attr.name, preview};
@@ -1215,7 +1539,9 @@ viewer::ObjectPreview FileSession::attribute_preview(const std::string &object_p
         preview = make_value_preview(attr.type, attr.space, cached.read);
     }
     if (!on_demand) spend_auto_attribute(cached.bytes);
-    if (attribute_preview_cache_.size() > 4096) attribute_preview_cache_.clear();
+    const uint64_t attr_preview_limit = settings_.resource.attribute_preview_cache_entries;
+    if (attr_preview_limit != 0 && attribute_preview_cache_.size() >= attr_preview_limit)
+        attribute_preview_cache_.clear();
     attribute_preview_cache_[key] = AttributePreviewCacheEntry{object_path, attr.name, preview};
     return preview;
 }
@@ -1225,7 +1551,10 @@ viewer::ObjectPreview FileSession::attribute_preview(const std::string &object_p
 // ---------------------------------------------------------------------------
 
 void FileSession::evict_read_cache(const std::string &protected_key) {
-    while (read_cache_.size() > kReadCacheEntryLimit || read_cache_bytes_ > kReadCacheByteLimit) {
+    const uint64_t entry_limit = settings_.resource.read_cache_entries;
+    const uint64_t byte_limit = settings_.resource.read_cache_bytes;
+    while ((entry_limit != 0 && read_cache_.size() > entry_limit) ||
+           (byte_limit != 0 && read_cache_bytes_ > byte_limit)) {
         if (read_cache_.size() <= 1) break;
         auto victim = read_cache_.end();
         for (auto iter = read_cache_.begin(); iter != read_cache_.end(); ++iter) {
@@ -1351,8 +1680,10 @@ void FileSession::invalidate_plot_caches_for_path(const std::string &path) {
 }
 
 void FileSession::evict_plot_cache(const std::string &protected_key) {
-    while (plot_cache_.size() > kPlotCacheEntryLimit ||
-           plot_cache_bytes_ > kPlotCacheByteLimit) {
+    const uint64_t entry_limit = settings_.plot.plot_cache_entries;
+    const uint64_t byte_limit = settings_.plot.plot_cache_bytes;
+    while ((entry_limit != 0 && plot_cache_.size() > entry_limit) ||
+           (byte_limit != 0 && plot_cache_bytes_ > byte_limit)) {
         if (plot_cache_.size() <= 1) break;
         auto victim = plot_cache_.end();
         for (auto iter = plot_cache_.begin(); iter != plot_cache_.end(); ++iter) {
@@ -1388,6 +1719,61 @@ const PlotCacheEntry &FileSession::store_plot_cache(const std::string &key,
     plot_cache_bytes_ += it->second.bytes;
     evict_plot_cache(key);
     return plot_cache_.find(key)->second;
+}
+
+void FileSession::invalidate_heatmap_caches_for_path(const std::string &path) {
+    for (auto it = heatmap_cache_.begin(); it != heatmap_cache_.end();) {
+        if (it->second.object_path == path) {
+            heatmap_cache_bytes_ = heatmap_cache_bytes_ >= it->second.bytes
+                                       ? heatmap_cache_bytes_ - it->second.bytes
+                                       : 0;
+            it = heatmap_cache_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void FileSession::evict_heatmap_cache(const std::string &protected_key) {
+    const uint64_t entry_limit = settings_.plot.plot_cache_entries;
+    const uint64_t byte_limit = settings_.plot.plot_cache_bytes;
+    while ((entry_limit != 0 && heatmap_cache_.size() > entry_limit) ||
+           (byte_limit != 0 && heatmap_cache_bytes_ > byte_limit)) {
+        if (heatmap_cache_.size() <= 1) break;
+        auto victim = heatmap_cache_.end();
+        for (auto iter = heatmap_cache_.begin(); iter != heatmap_cache_.end(); ++iter) {
+            if (iter->first == protected_key) continue;
+            if (victim == heatmap_cache_.end() || iter->second.stamp < victim->second.stamp)
+                victim = iter;
+        }
+        if (victim == heatmap_cache_.end()) break;
+        heatmap_cache_bytes_ = heatmap_cache_bytes_ >= victim->second.bytes
+                                   ? heatmap_cache_bytes_ - victim->second.bytes
+                                   : 0;
+        heatmap_cache_.erase(victim);
+        ++stats_.heatmap_cache_evictions;
+    }
+}
+
+const HeatmapCacheEntry &FileSession::store_heatmap_cache(const std::string &key,
+                                                          const std::string &path,
+                                                          viewer::HeatmapData data) {
+    if (const auto existing = heatmap_cache_.find(key); existing != heatmap_cache_.end()) {
+        heatmap_cache_bytes_ = heatmap_cache_bytes_ >= existing->second.bytes
+                                   ? heatmap_cache_bytes_ - existing->second.bytes
+                                   : 0;
+        heatmap_cache_.erase(existing);
+    }
+    HeatmapCacheEntry entry;
+    entry.object_path = path;
+    entry.data = std::move(data);
+    entry.bytes = entry.data.approximate_bytes();
+    entry.stamp = ++heatmap_cache_stamp_;
+    auto [it, inserted] = heatmap_cache_.emplace(key, std::move(entry));
+    (void)inserted;
+    heatmap_cache_bytes_ += it->second.bytes;
+    evict_heatmap_cache(key);
+    return heatmap_cache_.find(key)->second;
 }
 
 } // namespace h5b::doc

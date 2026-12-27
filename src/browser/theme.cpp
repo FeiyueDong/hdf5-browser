@@ -119,9 +119,9 @@ void apply_theme(bool dark) {
     plot.Colors[ImPlotCol_LegendText] = colors[ImGuiCol_Text];
     plot.Colors[ImPlotCol_InlayText] = colors[ImGuiCol_Text];
     plot.Colors[ImPlotCol_TitleText] = colors[ImGuiCol_Text];
-    plot.Colors[ImPlotCol_Line] =
-        dark ? ImVec4(0.36f, 0.66f, 0.97f, 1.0f) : ImVec4(0.13f, 0.42f, 0.78f, 1.0f);
-    plot.Colors[ImPlotCol_MarkerFill] = colors[ImGuiCol_Text];
+    // Automatic item color: cycles the colormap per curve/series item.
+    plot.Colors[ImPlotCol_Line] = IMPLOT_AUTO_COL;
+    plot.Colors[ImPlotCol_MarkerFill] = IMPLOT_AUTO_COL;
 }
 
 bool is_dark_theme() { return g_dark; }
