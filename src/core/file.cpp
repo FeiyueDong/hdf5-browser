@@ -491,9 +491,10 @@ File::~File() = default;
 Result<File> File::open_readonly(const std::string &utf8_path) {
     ensure_hdf5_initialized();
     if (utf8_path.empty()) return Result<File>::failure("文件路径为空");
+    std::vector<std::string> candidates;
     std::string encode_error;
-    const std::string hdf5_path = platform::hdf5_file_path(utf8_path, &encode_error);
-    if (hdf5_path.empty()) {
+    if (!platform::hdf5_file_path_candidates(utf8_path, candidates, encode_error) ||
+        candidates.empty()) {
         return Result<File>::failure(encode_error.empty() ? "文件路径编码转换失败：" + utf8_path
                                                           : encode_error + "：" + utf8_path);
     }
@@ -508,22 +509,32 @@ Result<File> File::open_readonly(const std::string &utf8_path) {
         return Result<File>::failure("路径不是普通文件：" + utf8_path);
     }
 
-    clear_hdf5_errors();
-    const htri_t accessible = H5Fis_accessible(hdf5_path.c_str(), H5P_DEFAULT);
-    if (accessible <= 0) {
-        std::string detail = take_hdf5_error();
-        if (accessible == 0) {
-            detail.clear();
+    FileHandle file;
+    std::string hdf5_path;
+    std::string last_detail;
+    bool accessible_any = false;
+    for (const std::string &candidate : candidates) {
+        clear_hdf5_errors();
+        const htri_t accessible = H5Fis_accessible(candidate.c_str(), H5P_DEFAULT);
+        if (accessible <= 0) {
+            (void)take_hdf5_error();
+            continue;
         }
-        return Result<File>::failure("不是可访问的 HDF5 文件：" + utf8_path +
-                                     (detail.empty() ? "" : "（" + detail + "）"));
+        accessible_any = true;
+        clear_hdf5_errors();
+        file.reset(H5Fopen(candidate.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT));
+        if (file) {
+            hdf5_path = candidate;
+            break;
+        }
+        last_detail = take_hdf5_error();
     }
-
-    clear_hdf5_errors();
-    FileHandle file(H5Fopen(hdf5_path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT));
     if (!file) {
+        if (!accessible_any) {
+            return Result<File>::failure("不是可访问的 HDF5 文件：" + utf8_path);
+        }
         return Result<File>::failure("无法以只读方式打开 HDF5 文件：" + utf8_path +
-                                     detail_suffix(take_hdf5_error()));
+                                     detail_suffix(last_detail));
     }
 
     auto impl = std::make_unique<Impl>();

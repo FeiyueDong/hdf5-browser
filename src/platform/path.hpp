@@ -14,14 +14,20 @@ std::filesystem::path path_from_utf8(std::string_view utf8);
 // Absolute, normalized path used to deduplicate already-open file tabs.
 std::string canonical_file_path(const std::string &utf8_path);
 
-// Converts a UTF-8 file path into the byte encoding expected by HDF5's file
-// APIs on this platform. On POSIX this is just the UTF-8 bytes. On Windows,
-// HDF5's standard file driver ultimately calls the narrow C runtime (ANSI code
-// page), so the path is converted wide -> ACP. Returns an empty string and
-// fills `error` if the path cannot be represented.
-std::string hdf5_file_path(const std::string &utf8_path, std::string *error);
+// Produces candidate file path byte strings for HDF5's C file APIs, in
+// preference order. On POSIX the only candidate is the UTF-8 path itself.
+// On Windows the UTF-8 path is preferred; if the current HDF5 build's file
+// driver requires the ANSI code page, an exact (lossless, round-trip verified)
+// ANSI conversion is offered as a secondary candidate. Lossy conversions are
+// never silently used. Returns false and fills `error` if the input is empty
+// or cannot be represented as UTF-8/UTF-16.
+bool hdf5_file_path_candidates(const std::string &utf8_path,
+                               std::vector<std::string> &candidates, std::string &error);
 
-// Returns command line arguments as UTF-8 (including argv[0]).
-std::vector<std::string> command_line_arguments_utf8(int argc, char **argv);
+// Returns command line arguments as UTF-8 (including argv[0]). On Windows the
+// wide command line is converted strictly; conversion failure returns false
+// and an explicit error instead of a partially converted string.
+bool command_line_arguments_utf8(int argc, char **argv, std::vector<std::string> &args,
+                                 std::string &error);
 
 } // namespace h5b::platform
