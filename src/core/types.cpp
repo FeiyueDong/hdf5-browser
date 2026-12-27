@@ -271,6 +271,205 @@ const TypeInfo *value_base_type(const TypeInfo &type) {
     return &type;
 }
 
+bool validate_array_layout(const TypeInfo &type, uint64_t &values_per_element,
+                           std::string *reason) {
+    auto fail = [&](const char *text) {
+        if (reason) *reason = text;
+        return false;
+    };
+    values_per_element = 0;
+    if (type.truncated) return fail("Array 类型描述被截断，暂不支持读取");
+    if (type.type_class != TypeClass::Array) return fail("类型不是 Array");
+    if (!type.super) return fail("Array 缺少基础元素类型描述");
+    if (type.super->truncated) return fail("Array 基础类型描述被截断，暂不支持读取");
+    if (type.super->type_class == TypeClass::Unknown) return fail("Array 基础类型未知");
+    if (type.array_dims.empty()) return fail("Array 内部维度缺失（ndims <= 0）");
+    if (type.array_dims.size() > static_cast<size_t>(H5S_MAX_RANK)) {
+        return fail("Array 内部维度数量超过上限");
+    }
+    uint64_t product = 1;
+    for (uint64_t dim : type.array_dims) {
+        if (dim == 0) return fail("Array 内部维度包含 0");
+        uint64_t next = 0;
+        if (!checked_mul_u64(product, dim, next)) {
+            return fail("Array 内部维度乘积溢出");
+        }
+        product = next;
+    }
+    if (!type.super->size_known || type.super->size == 0) {
+        return fail("Array 基础类型大小未知或无效");
+    }
+    uint64_t expected_size = 0;
+    if (!checked_mul_u64(product, static_cast<uint64_t>(type.super->size), expected_size)) {
+        return fail("Array 总字节数计算溢出");
+    }
+    if (!type.size_known || static_cast<uint64_t>(type.size) != expected_size) {
+        return fail("Array 总大小与内部维度乘积不一致（舍入或描述无效）");
+    }
+    values_per_element = product;
+    return true;
+}
+
+bool array_values_per_element(const TypeInfo &type, uint64_t &out) {
+    return validate_array_layout(type, out, nullptr);
+}
+
+bool array_element_byte_offset(const TypeInfo &type, uint64_t value_index, uint64_t &out) {
+    uint64_t count = 0;
+    if (!validate_array_layout(type, count, nullptr)) return false;
+    if (value_index >= count) return false;
+    return checked_mul_u64(value_index, static_cast<uint64_t>(type.super->size), out);
+}
+
+bool type_values_per_record(const TypeInfo &type, uint64_t &out) {
+    out = 1;
+    if (type.type_class == TypeClass::Array) {
+        return array_values_per_element(type, out);
+    }
+    if (type.truncated) return false;
+    return true;
+}
+
+bool value_flat_index(const TypeInfo &type, uint64_t record_index, uint64_t value_index,
+                      uint64_t &out) {
+    uint64_t per_record = 0;
+    if (!type_values_per_record(type, per_record)) return false;
+    if (type.type_class != TypeClass::Array && value_index != 0) return false;
+    if (type.type_class == TypeClass::Array && value_index >= per_record) return false;
+    uint64_t base = 0;
+    if (!checked_mul_u64(record_index, per_record, base)) return false;
+    if (value_index > std::numeric_limits<uint64_t>::max() - base) return false;
+    out = base + value_index;
+    return true;
+}
+
+uint64_t string_result_slot_bytes(uint64_t fixed_size) {
+    return fixed_size + static_cast<uint64_t>(sizeof(std::string));
+}
+
+ArraySupport analyze_array_type(const TypeInfo &type) {
+    ArraySupport out;
+    if (type.type_class != TypeClass::Array) {
+        out.reason = "类型不是 Array";
+        return out;
+    }
+    std::string layout_reason;
+    uint64_t vpe = 0;
+    if (!validate_array_layout(type, vpe, &layout_reason)) {
+        out.reason = layout_reason;
+        return out;
+    }
+    out.values_per_element = vpe;
+    const TypeInfo &base = *type.super;
+    uint64_t mem_elem = 0;
+    uint64_t result_slot = 0;
+    switch (base.type_class) {
+        case TypeClass::Integer: {
+            const auto kind = supported_value_kind(base);
+            if (!kind || (*kind != ValueKind::Int64 && *kind != ValueKind::UInt64)) {
+                out.reason = "暂不支持读取 Array 的非标准整数基础类型";
+                return out;
+            }
+            out.kind = *kind;
+            mem_elem = static_cast<uint64_t>(base.size);
+            result_slot = sizeof(int64_t);
+            break;
+        }
+        case TypeClass::Float: {
+            const auto kind = supported_value_kind(base);
+            if (!kind || (*kind != ValueKind::Float32 && *kind != ValueKind::Float64)) {
+                out.reason = "暂不支持读取 Array 的非标准浮点基础类型";
+                return out;
+            }
+            out.kind = *kind;
+            mem_elem = (*kind == ValueKind::Float32) ? sizeof(float) : sizeof(double);
+            result_slot = mem_elem;
+            break;
+        }
+        case TypeClass::Enum: {
+            const auto kind = supported_value_kind(base);
+            if (!kind || (*kind != ValueKind::Int64 && *kind != ValueKind::UInt64) ||
+                !base.super || base.super->type_class != TypeClass::Integer ||
+                !base.super->size_known || base.super->size == 0) {
+                out.reason = "暂不支持读取 Array 的非标准基础类型 Enum";
+                return out;
+            }
+            out.kind = *kind;
+            out.special_decode = true;
+            mem_elem = static_cast<uint64_t>(base.super->size);
+            result_slot = sizeof(int64_t);
+            break;
+        }
+        case TypeClass::String: {
+            if (base.variable_length) {
+                out.reason = "暂不支持读取 Array 的可变长度字符串基础类型";
+                return out;
+            }
+            if (!base.size_known || base.size == 0) {
+                out.reason = "暂不支持读取 Array 的大小无效固定长度字符串基础类型";
+                return out;
+            }
+            if (base.cset != StringCset::Ascii && base.cset != StringCset::Utf8) {
+                out.reason = "暂不支持读取 Array 的该字符集固定长度字符串基础类型";
+                return out;
+            }
+            if (base.str_pad == StringPad::Unknown) {
+                out.reason = "暂不支持读取 Array 的未知填充规则固定长度字符串基础类型";
+                return out;
+            }
+            out.kind = ValueKind::String;
+            out.special_decode = true;
+            out.is_string = true;
+            mem_elem = static_cast<uint64_t>(base.size);
+            out.string_element_size = mem_elem;
+            result_slot = string_result_slot_bytes(mem_elem);
+            break;
+        }
+        case TypeClass::Array:
+            out.reason = "暂不支持读取嵌套 Array 基础类型";
+            return out;
+        case TypeClass::Compound:
+            out.reason = "暂不支持读取 Array 的 Compound 基础类型";
+            return out;
+        case TypeClass::Vlen:
+            out.reason = "暂不支持读取 Array 的 Vlen 基础类型";
+            return out;
+        case TypeClass::Reference:
+            out.reason = "暂不支持读取 Array 的 HDF5 Reference 基础类型";
+            return out;
+        case TypeClass::Opaque:
+            out.reason = "暂不支持读取 Array 的 Opaque 基础类型";
+            return out;
+        case TypeClass::Bitfield:
+            out.reason = "暂不支持读取 Array 的 Bitfield 基础类型";
+            return out;
+        case TypeClass::Time:
+            out.reason = "暂不支持读取 Array 的 Time 基础类型";
+            return out;
+        case TypeClass::Complex:
+            out.reason = "暂不支持读取 Array 的 Complex 基础类型";
+            return out;
+        case TypeClass::Unknown:
+            out.reason = "Array 基础类型未知，暂不支持读取";
+            return out;
+    }
+    uint64_t mem_size = 0;
+    uint64_t result_size = 0;
+    if (!checked_mul_u64(vpe, mem_elem, mem_size) ||
+        !checked_mul_u64(vpe, result_slot, result_size) ||
+        mem_size > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) ||
+        result_size > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+        out.reason = "Array 元素字节数计算溢出";
+        return out;
+    }
+    out.memory_element_size = mem_elem;
+    out.memory_size = mem_size;
+    out.result_slot_size = result_slot;
+    out.result_size = result_size;
+    out.readable = true;
+    return out;
+}
+
 CompoundMemberSupport analyze_compound_member(const TypeInfo &member_type) {
     CompoundMemberSupport out;
     const TypeInfo &type = member_type;
@@ -287,6 +486,7 @@ CompoundMemberSupport analyze_compound_member(const TypeInfo &member_type) {
             }
             out.readable = true;
             out.kind = *kind;
+            out.memory_element_size = type.size;
             out.memory_size = type.size;
             out.result_size = sizeof(int64_t);
             return out;
@@ -299,6 +499,7 @@ CompoundMemberSupport analyze_compound_member(const TypeInfo &member_type) {
             }
             out.readable = true;
             out.kind = *kind;
+            out.memory_element_size = type.size;
             out.memory_size = type.size;
             out.result_size = (*kind == ValueKind::Float32) ? sizeof(float) : sizeof(double);
             return out;
@@ -323,6 +524,7 @@ CompoundMemberSupport analyze_compound_member(const TypeInfo &member_type) {
             out.readable = true;
             out.kind = ValueKind::String;
             out.special_decode = true;
+            out.memory_element_size = type.size;
             out.memory_size = type.size;
             out.result_size = type.size;
             return out;
@@ -339,6 +541,7 @@ CompoundMemberSupport analyze_compound_member(const TypeInfo &member_type) {
             out.readable = true;
             out.kind = *kind;
             out.special_decode = true;
+            out.memory_element_size = type.super->size;
             out.memory_size = type.super->size;
             out.result_size = sizeof(int64_t);
             return out;
@@ -346,9 +549,27 @@ CompoundMemberSupport analyze_compound_member(const TypeInfo &member_type) {
         case TypeClass::Compound:
             out.reason = "暂不支持读取嵌套 Compound";
             return out;
-        case TypeClass::Array:
-            out.reason = "暂不支持读取 H5T_ARRAY";
+        case TypeClass::Array: {
+            const ArraySupport array = analyze_array_type(type);
+            if (!array.readable) {
+                out.reason = array.reason;
+                return out;
+            }
+            if (array.memory_size > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) ||
+                array.result_size > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+                out.reason = "Array 成员字节数超出平台范围";
+                return out;
+            }
+            out.readable = true;
+            out.kind = array.kind;
+            out.special_decode = array.special_decode;
+            out.is_array = true;
+            out.values_per_record = array.values_per_element;
+            out.memory_element_size = array.memory_element_size;
+            out.memory_size = static_cast<size_t>(array.memory_size);
+            out.result_size = static_cast<size_t>(array.result_size);
             return out;
+        }
         case TypeClass::Vlen:
             out.reason = "暂不支持读取 Vlen";
             return out;
@@ -422,6 +643,12 @@ bool type_has_fixed_size(const TypeInfo &type) {
 bool checked_mul_u64(uint64_t a, uint64_t b, uint64_t &out) {
     if (a != 0 && b > std::numeric_limits<uint64_t>::max() / a) return false;
     out = a * b;
+    return true;
+}
+
+bool checked_add_u64(uint64_t a, uint64_t b, uint64_t &out) {
+    if (b > std::numeric_limits<uint64_t>::max() - a) return false;
+    out = a + b;
     return true;
 }
 

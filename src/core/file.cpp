@@ -899,11 +899,389 @@ std::string read_error_with_detail(const std::string &prefix, const std::string 
 
 namespace {
 
+hid_t native_integer_type(IntSign sign, size_t size);
+
+bool build_array_memory_type(hid_t file_array_type, const TypeInfo &array_type,
+                             const ArraySupport &support, DatatypeHandle &out,
+                             std::string &error) {
+    out.reset();
+    if (!array_type.super) {
+        error = "Array 基础类型无效";
+        return false;
+    }
+    const TypeInfo &super = *array_type.super;
+    DatatypeHandle string_super;
+    DatatypeHandle enum_native_type;
+    DatatypeHandle enum_native_base;
+    hid_t element_mem = -1;
+    switch (super.type_class) {
+        case TypeClass::Integer: {
+            element_mem = native_integer_type(super.sign, super.size);
+            if (element_mem < 0) {
+                error = "无法确定 Array 整数内存类型";
+                return false;
+            }
+            break;
+        }
+        case TypeClass::Float: {
+            if (support.kind == ValueKind::Float32) {
+                element_mem = H5T_NATIVE_FLOAT;
+            } else if (support.kind == ValueKind::Float64) {
+                element_mem = H5T_NATIVE_DOUBLE;
+            } else {
+                error = "无法确定 Array 浮点内存类型";
+                return false;
+            }
+            break;
+        }
+        case TypeClass::Enum: {
+            const TypeInfo *base = super.super.get();
+            if (!base || base->type_class != TypeClass::Integer || !base->size_known) {
+                error = "Array Enum 基础整数类型无效";
+                return false;
+            }
+            // Prefer the native integer base type corresponding to the file
+            // Enum super type; fall back to the matching H5T_NATIVE_* type.
+            bool native_ok = false;
+            clear_hdf5_errors();
+            DatatypeHandle file_enum(H5Tget_super(file_array_type));
+            if (file_enum) {
+                clear_hdf5_errors();
+                enum_native_type.reset(H5Tget_native_type(file_enum.get(), H5T_DIR_ASCEND));
+                if (!enum_native_type) (void)take_hdf5_error();
+            } else {
+                (void)take_hdf5_error();
+            }
+            if (enum_native_type) {
+                const H5T_class_t cls = H5Tget_class(enum_native_type.get());
+                if (cls == H5T_ENUM) {
+                    clear_hdf5_errors();
+                    enum_native_base.reset(H5Tget_super(enum_native_type.get()));
+                    if (!enum_native_base) (void)take_hdf5_error();
+                } else if (cls == H5T_INTEGER) {
+                    enum_native_base.reset(H5Tcopy(enum_native_type.get()));
+                }
+            }
+            if (enum_native_base &&
+                H5Tget_class(enum_native_base.get()) == H5T_INTEGER &&
+                static_cast<size_t>(H5Tget_size(enum_native_base.get())) == base->size &&
+                ((base->sign == IntSign::Signed &&
+                  H5Tget_sign(enum_native_base.get()) == H5T_SGN_2) ||
+                 (base->sign == IntSign::Unsigned &&
+                  H5Tget_sign(enum_native_base.get()) == H5T_SGN_NONE))) {
+                element_mem = enum_native_base.get();
+                native_ok = true;
+            }
+            if (!native_ok) {
+                enum_native_type.reset();
+                enum_native_base.reset();
+                element_mem = native_integer_type(base->sign, base->size);
+            }
+            if (element_mem < 0) {
+                error = "无法确定 Array Enum 原生基础整数内存类型";
+                return false;
+            }
+            break;
+        }
+        case TypeClass::String: {
+            clear_hdf5_errors();
+            DatatypeHandle file_super(H5Tget_super(file_array_type));
+            if (!file_super) {
+                error = "无法读取 Array 字符串基础类型" + detail_suffix(take_hdf5_error());
+                return false;
+            }
+            clear_hdf5_errors();
+            string_super.reset(H5Tcopy(file_super.get()));
+            if (!string_super) {
+                error = "无法创建 Array 字符串内存基础类型" + detail_suffix(take_hdf5_error());
+                return false;
+            }
+            element_mem = string_super.get();
+            break;
+        }
+        default:
+            error = "不支持的 Array 基础类型";
+            return false;
+    }
+    std::vector<hsize_t> dims;
+    dims.reserve(array_type.array_dims.size());
+    for (uint64_t dim : array_type.array_dims) {
+        if (dim > static_cast<uint64_t>(std::numeric_limits<hsize_t>::max())) {
+            error = "Array 内部维度超出 HDF5 范围";
+            return false;
+        }
+        dims.push_back(static_cast<hsize_t>(dim));
+    }
+    clear_hdf5_errors();
+    DatatypeHandle array_mem(
+        H5Tarray_create2(element_mem, static_cast<int>(dims.size()), dims.data()));
+    if (!array_mem) {
+        error = "无法创建内存 Array 类型" + detail_suffix(take_hdf5_error());
+        return false;
+    }
+    out = std::move(array_mem);
+    return true;
+}
+
+DataRead read_array_values(bool is_attribute, hid_t object_id, hid_t type_id, hid_t space_id,
+                           const TypeInfo &ti, const SpaceInfo &sp,
+                           const DataSelection &requested, const ReadLimits &limits) {
+    using core::DataRead;
+    using core::ReadState;
+
+    const ArraySupport support = analyze_array_type(ti);
+    if (!support.readable) {
+        return DataRead::failure(ReadState::Unsupported,
+                                 "暂不支持读取该 Array 类型的内容：" + support.reason);
+    }
+    if (sp.space_class == SpaceClass::Unknown) {
+        return DataRead::failure(ReadState::Error, "数据空间信息无效");
+    }
+    if (sp.count_overflow) {
+        return DataRead::failure(ReadState::Unsupported, "数据空间元素数量超出可计算范围");
+    }
+    if (sp.is_null()) {
+        return DataRead::failure(ReadState::Empty, "Null Dataspace：对象没有数据空间");
+    }
+    if (sp.is_simple() && sp.element_count == 0) {
+        return DataRead::failure(ReadState::Empty, "空数组：元素数量为 0");
+    }
+    const bool scalar_space = sp.is_scalar();
+    if (!scalar_space) {
+        if (sp.space_class != SpaceClass::Simple) {
+            return DataRead::failure(ReadState::Unsupported, "无法识别的数据空间类别");
+        }
+        if (sp.rank != 1 || sp.dims.size() != 1) {
+            return DataRead::failure(
+                ReadState::Unsupported,
+                is_attribute
+                    ? "Rank 2+ Array Attribute 仅展示完整类型结构与 Shape，暂不读取内容"
+                    : "Rank 2+ Array Dataset 仅展示完整类型结构与 Shape，不提供内容表格");
+        }
+    }
+
+    DataSelection selection;
+    if (is_attribute) {
+        selection = scalar_space ? DataSelection{} : full_selection(sp);
+    } else if (scalar_space) {
+        if (!requested.empty()) {
+            return DataRead::failure(ReadState::Error, "标量数据不接受切片选择");
+        }
+        selection = {};
+    } else {
+        if (requested.start.size() != 1 || requested.count.size() != 1) {
+            return DataRead::failure(ReadState::Error, "读取范围维度与数据空间不一致");
+        }
+        const uint64_t dim = sp.dims[0];
+        if (requested.start[0] > dim || requested.count[0] > dim - requested.start[0]) {
+            return DataRead::failure(ReadState::Error, "读取范围超出数据空间边界");
+        }
+        selection = requested;
+    }
+
+    uint64_t element_count = 1;
+    if (scalar_space) {
+        element_count = 1;
+    } else if (!selection_element_count(selection, element_count)) {
+        return DataRead::failure(ReadState::Error, "读取范围元素数量计算溢出");
+    }
+    if (element_count == 0) {
+        return DataRead::failure(ReadState::Empty, "读取范围为空（0 个元素）");
+    }
+    uint64_t total_values = 0;
+    if (!checked_mul_u64(element_count, support.values_per_element, total_values)) {
+        return DataRead::failure(ReadState::OverBudget, "Array 基础元素数量计算溢出");
+    }
+    if (limits.max_elements != 0 && element_count > limits.max_elements) {
+        return DataRead::failure(
+            ReadState::OverBudget,
+            "读取元素数量 " + std::to_string(element_count) + " 超过单次上限 " +
+                std::to_string(limits.max_elements));
+    }
+    if (limits.max_elements != 0 && total_values > limits.max_elements) {
+        return DataRead::failure(
+            ReadState::OverBudget,
+            "Array 基础元素数量 " + std::to_string(total_values) +
+                "（外部元素 " + std::to_string(element_count) + " × 每个 Array " +
+                std::to_string(support.values_per_element) + "）超过单次上限 " +
+                std::to_string(limits.max_elements));
+    }
+    if (element_count > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) ||
+        total_values > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+        return DataRead::failure(ReadState::OverBudget, "Array 读取元素数量超出平台索引范围");
+    }
+    if (support.memory_element_size == 0 || support.result_slot_size == 0) {
+        return DataRead::failure(ReadState::Error, "Array 数据类型大小无效");
+    }
+    uint64_t temporary_bytes = 0;
+    uint64_t final_bytes = 0;
+    uint64_t total_bytes = 0;
+    if (!checked_mul_u64(total_values, support.memory_element_size, temporary_bytes) ||
+        !checked_mul_u64(total_values, support.result_slot_size, final_bytes) ||
+        temporary_bytes > std::numeric_limits<uint64_t>::max() - final_bytes) {
+        return DataRead::failure(ReadState::OverBudget, "Array 读取字节数计算溢出");
+    }
+    total_bytes = temporary_bytes + final_bytes;
+    if (limits.max_bytes != 0 && total_bytes > limits.max_bytes) {
+        return DataRead::failure(
+            ReadState::OverBudget,
+            "Array 读取需要 " + std::to_string(total_bytes) + " 字节（临时数组缓冲 " +
+                std::to_string(temporary_bytes) + " 字节 + 结果缓冲 " +
+                std::to_string(final_bytes) + " 字节），超过上限 " +
+                std::to_string(limits.max_bytes) + " 字节");
+    }
+    if (temporary_bytes > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) ||
+        final_bytes > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+        return DataRead::failure(ReadState::Error, "Array 读取缓冲大小超出平台范围");
+    }
+
+    DatatypeHandle mem_type;
+    std::string type_error;
+    if (!build_array_memory_type(type_id, ti, support, mem_type, type_error)) {
+        return DataRead::failure(ReadState::Error, type_error);
+    }
+
+    DataspaceHandle mem_space;
+    DataspaceHandle file_space;
+    if (scalar_space) {
+        mem_space.reset(H5Screate(H5S_SCALAR));
+    } else {
+        const hsize_t dims[1] = {static_cast<hsize_t>(element_count)};
+        mem_space.reset(H5Screate_simple(1, dims, nullptr));
+    }
+    if (!mem_space) {
+        return DataRead::failure(ReadState::Error,
+                                 "无法创建内存数据空间" + detail_suffix(take_hdf5_error()));
+    }
+    if (!is_attribute) {
+        clear_hdf5_errors();
+        file_space.reset(H5Scopy(space_id));
+        if (!file_space) {
+            return DataRead::failure(ReadState::Error,
+                                     "无法复制文件数据空间" + detail_suffix(take_hdf5_error()));
+        }
+        if (!scalar_space) {
+            const hsize_t hstart[1] = {static_cast<hsize_t>(selection.start[0])};
+            const hsize_t hcount[1] = {static_cast<hsize_t>(selection.count[0])};
+            clear_hdf5_errors();
+            if (H5Sselect_hyperslab(file_space.get(), H5S_SELECT_SET, hstart, nullptr, hcount,
+                                    nullptr) < 0) {
+                return DataRead::failure(ReadState::Error,
+                                         "选择数据范围失败" + detail_suffix(take_hdf5_error()));
+            }
+        }
+    }
+
+    try {
+        std::vector<unsigned char> temp(static_cast<size_t>(temporary_bytes), 0);
+        clear_hdf5_errors();
+        herr_t rc = 0;
+        if (is_attribute) {
+            rc = H5Aread(object_id, mem_type.get(), temp.data());
+        } else {
+            rc = H5Dread(object_id, mem_type.get(), mem_space.get(), file_space.get(),
+                         H5P_DEFAULT, temp.data());
+        }
+        if (rc < 0) {
+            const std::string detail = take_hdf5_error();
+            return DataRead::failure(ReadState::Error,
+                                     read_error_with_detail("读取 Array 数据失败", detail));
+        }
+
+        DataRead out;
+        out.state = ReadState::Success;
+        out.scalar_space = scalar_space;
+        out.total_elements = sp.element_count;
+        out.data.kind = support.kind;
+        out.data.scalar = scalar_space;
+        out.selection_start = selection.start;
+        out.selection_count = selection.count;
+        if (scalar_space) {
+            out.selection_is_full = true;
+        } else if (is_attribute) {
+            out.selection_is_full = true;
+            out.selection_count = sp.dims;
+        } else {
+            out.selection_is_full =
+                (selection.start.size() == 1 && selection.start[0] == 0 &&
+                 selection.count.size() == 1 && selection.count[0] == sp.dims[0]);
+        }
+        if (!scalar_space) out.data.selection_dims = out.selection_count;
+
+        const size_t n = static_cast<size_t>(total_values);
+        const size_t stride = static_cast<size_t>(support.memory_element_size);
+        if (support.kind == ValueKind::Int64) {
+            out.data.i64.resize(n);
+            for (size_t i = 0; i < n; ++i) {
+                const unsigned char *src = temp.data() + i * stride;
+                int64_t value = 0;
+                switch (stride) {
+                    case 1: { int8_t v = 0; std::memcpy(&v, src, 1); value = v; break; }
+                    case 2: { int16_t v = 0; std::memcpy(&v, src, 2); value = v; break; }
+                    case 4: { int32_t v = 0; std::memcpy(&v, src, 4); value = v; break; }
+                    case 8: std::memcpy(&value, src, 8); break;
+                    default:
+                        return DataRead::failure(ReadState::Error,
+                                                 "不支持的 Array 整数内存宽度");
+                }
+                out.data.i64[i] = value;
+            }
+        } else if (support.kind == ValueKind::UInt64) {
+            out.data.u64.resize(n);
+            for (size_t i = 0; i < n; ++i) {
+                const unsigned char *src = temp.data() + i * stride;
+                uint64_t value = 0;
+                switch (stride) {
+                    case 1: { uint8_t v = 0; std::memcpy(&v, src, 1); value = v; break; }
+                    case 2: { uint16_t v = 0; std::memcpy(&v, src, 2); value = v; break; }
+                    case 4: { uint32_t v = 0; std::memcpy(&v, src, 4); value = v; break; }
+                    case 8: std::memcpy(&value, src, 8); break;
+                    default:
+                        return DataRead::failure(ReadState::Error,
+                                                 "不支持的 Array 整数内存宽度");
+                }
+                out.data.u64[i] = value;
+            }
+        } else if (support.kind == ValueKind::Float32) {
+            out.data.f32.resize(n);
+            for (size_t i = 0; i < n; ++i) {
+                float value = 0.0f;
+                std::memcpy(&value, temp.data() + i * stride, sizeof(float));
+                out.data.f32[i] = value;
+            }
+        } else if (support.kind == ValueKind::Float64) {
+            out.data.f64.resize(n);
+            for (size_t i = 0; i < n; ++i) {
+                double value = 0.0;
+                std::memcpy(&value, temp.data() + i * stride, sizeof(double));
+                out.data.f64[i] = value;
+            }
+        } else if (support.kind == ValueKind::String) {
+            const size_t str_size = static_cast<size_t>(support.string_element_size);
+            out.data.strings.resize(n);
+            for (size_t i = 0; i < n; ++i) {
+                const unsigned char *src = temp.data() + i * stride;
+                out.data.strings[i].assign(reinterpret_cast<const char *>(src), str_size);
+            }
+        } else {
+            return DataRead::failure(ReadState::Unsupported, "不支持的 Array 元素类型");
+        }
+        return out;
+    } catch (const std::bad_alloc &) {
+        return DataRead::failure(ReadState::Error, "Array 读取内存分配失败");
+    }
+}
+
 DataRead read_values(bool is_attribute, hid_t object_id, hid_t type_id, hid_t space_id,
                      const TypeInfo &ti, const SpaceInfo &sp, const DataSelection &requested,
                      const ReadLimits &limits) {
     using core::DataRead;
     using core::ReadState;
+
+    if (ti.type_class == TypeClass::Array) {
+        return read_array_values(is_attribute, object_id, type_id, space_id, ti, sp, requested,
+                                 limits);
+    }
 
     const auto value_kind = supported_value_kind(ti);
     if (!value_kind) {
@@ -1485,6 +1863,24 @@ CompoundRead read_compound_values(bool is_attribute, hid_t object_id, hid_t type
             "Compound 读取记录数量 " + std::to_string(count) + " 超过单次上限 " +
                 std::to_string(limits.max_elements));
     }
+    // Array members also constrain their internal flattened element count
+    // (records * values_per_record), not only the external record count.
+    for (const auto &field : selected) {
+        if (!field.support.is_array || field.support.values_per_record <= 1) continue;
+        uint64_t internal_values = 0;
+        if (!checked_mul_u64(count, field.support.values_per_record, internal_values)) {
+            return CompoundRead::failure(ReadState::OverBudget,
+                                         "Compound Array 成员基础元素数量计算溢出");
+        }
+        if (limits.max_elements != 0 && internal_values > limits.max_elements) {
+            return CompoundRead::failure(
+                ReadState::OverBudget,
+                "Compound Array 成员 '" + field.member->name + "' 基础元素数量 " +
+                    std::to_string(internal_values) + "（记录 " + std::to_string(count) +
+                    " × 每个 Array " + std::to_string(field.support.values_per_record) +
+                    "）超过单次上限 " + std::to_string(limits.max_elements));
+        }
+    }
     if (limits.max_bytes != 0 && layout.total_bytes > limits.max_bytes) {
         return CompoundRead::failure(
             ReadState::OverBudget,
@@ -1510,7 +1906,12 @@ CompoundRead read_compound_values(bool is_attribute, hid_t object_id, hid_t type
     uint64_t offset = 0;
     for (auto &field : selected) {
         field.mem_offset = offset;
-        offset += static_cast<uint64_t>(field.support.memory_size);
+        uint64_t next_offset = 0;
+        if (!checked_add_u64(offset, static_cast<uint64_t>(field.support.memory_size),
+                             next_offset)) {
+            return CompoundRead::failure(ReadState::Error, "Compound 内存成员偏移计算溢出");
+        }
+        offset = next_offset;
 
         clear_hdf5_errors();
         DatatypeHandle file_member(H5Tget_member_type(type_id,
@@ -1523,7 +1924,22 @@ CompoundRead read_compound_values(bool is_attribute, hid_t object_id, hid_t type
         DatatypeHandle owned_mem_member;
         hid_t mem_member = -1;
         const TypeInfo &member_type = *field.member->type;
-        if (field.support.kind == ValueKind::String) {
+        if (member_type.type_class == TypeClass::Array) {
+            const ArraySupport array_support = analyze_array_type(member_type);
+            if (!array_support.readable) {
+                return CompoundRead::failure(
+                    ReadState::Unsupported,
+                    compound_field_reason(field.member->name, array_support.reason));
+            }
+            std::string type_error;
+            if (!build_array_memory_type(file_member.get(), member_type, array_support,
+                                         owned_mem_member, type_error)) {
+                return CompoundRead::failure(ReadState::Error,
+                                             read_error_with_detail("构建内存 Array 成员类型失败",
+                                                                    type_error));
+            }
+            mem_member = owned_mem_member.get();
+        } else if (field.support.kind == ValueKind::String) {
             owned_mem_member.reset(H5Tcopy(file_member.get()));
             if (!owned_mem_member) {
                 return CompoundRead::failure(ReadState::Error,
@@ -1628,7 +2044,95 @@ CompoundRead read_compound_values(bool is_attribute, hid_t object_id, hid_t type
             if (!scalar_space) buffer.data.selection_dims = {count};
             const unsigned char *base = temp.data() + static_cast<size_t>(field.mem_offset);
 
-            if (field.support.kind == ValueKind::String) {
+            if (field.support.is_array) {
+                uint64_t total_values = 0;
+                if (!checked_mul_u64(n, field.support.values_per_record, total_values) ||
+                    total_values > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+                    return CompoundRead::failure(ReadState::Error,
+                                                 "Compound Array 成员元素数量计算溢出");
+                }
+                const size_t values = static_cast<size_t>(total_values);
+                const size_t record_size = static_cast<size_t>(layout.record_size);
+                const size_t value_stride = static_cast<size_t>(field.support.memory_element_size);
+                const size_t vpr = static_cast<size_t>(field.support.values_per_record);
+                if (field.support.kind == ValueKind::String) {
+                    const size_t str_size =
+                        static_cast<size_t>(field.member->type->super->size);
+                    buffer.data.strings.resize(values);
+                    for (size_t i = 0; i < values; ++i) {
+                        const size_t record = i / vpr;
+                        const size_t slot = i % vpr;
+                        const unsigned char *src = base + record * record_size +
+                                                   slot * value_stride;
+                        std::string raw(str_size, '\0');
+                        std::memcpy(raw.data(), src, str_size);
+                        buffer.data.strings[i] = std::move(raw);
+                    }
+                } else if (field.support.kind == ValueKind::Int64) {
+                    buffer.data.i64.resize(values);
+                    for (size_t i = 0; i < values; ++i) {
+                        const size_t record = i / vpr;
+                        const size_t slot = i % vpr;
+                        const unsigned char *src = base + record * record_size +
+                                                   slot * value_stride;
+                        int64_t value = 0;
+                        switch (value_stride) {
+                            case 1: { int8_t v = 0; std::memcpy(&v, src, 1); value = v; break; }
+                            case 2: { int16_t v = 0; std::memcpy(&v, src, 2); value = v; break; }
+                            case 4: { int32_t v = 0; std::memcpy(&v, src, 4); value = v; break; }
+                            case 8: std::memcpy(&value, src, 8); break;
+                            default:
+                                return CompoundRead::failure(ReadState::Error,
+                                                               "不支持的 Array 整数内存宽度");
+                        }
+                        buffer.data.i64[i] = value;
+                    }
+                } else if (field.support.kind == ValueKind::UInt64) {
+                    buffer.data.u64.resize(values);
+                    for (size_t i = 0; i < values; ++i) {
+                        const size_t record = i / vpr;
+                        const size_t slot = i % vpr;
+                        const unsigned char *src = base + record * record_size +
+                                                   slot * value_stride;
+                        uint64_t value = 0;
+                        switch (value_stride) {
+                            case 1: { uint8_t v = 0; std::memcpy(&v, src, 1); value = v; break; }
+                            case 2: { uint16_t v = 0; std::memcpy(&v, src, 2); value = v; break; }
+                            case 4: { uint32_t v = 0; std::memcpy(&v, src, 4); value = v; break; }
+                            case 8: std::memcpy(&value, src, 8); break;
+                            default:
+                                return CompoundRead::failure(ReadState::Error,
+                                                               "不支持的 Array 整数内存宽度");
+                        }
+                        buffer.data.u64[i] = value;
+                    }
+                } else if (field.support.kind == ValueKind::Float32) {
+                    buffer.data.f32.resize(values);
+                    for (size_t i = 0; i < values; ++i) {
+                        const size_t record = i / vpr;
+                        const size_t slot = i % vpr;
+                        const unsigned char *src = base + record * record_size +
+                                                   slot * value_stride;
+                        float value = 0.0f;
+                        std::memcpy(&value, src, sizeof(float));
+                        buffer.data.f32[i] = value;
+                    }
+                } else if (field.support.kind == ValueKind::Float64) {
+                    buffer.data.f64.resize(values);
+                    for (size_t i = 0; i < values; ++i) {
+                        const size_t record = i / vpr;
+                        const size_t slot = i % vpr;
+                        const unsigned char *src = base + record * record_size +
+                                                   slot * value_stride;
+                        double value = 0.0;
+                        std::memcpy(&value, src, sizeof(double));
+                        buffer.data.f64[i] = value;
+                    }
+                } else {
+                    return CompoundRead::failure(ReadState::Unsupported,
+                                                 "不支持的 Compound Array 成员类型");
+                }
+            } else if (field.support.kind == ValueKind::String) {
                 const size_t size = field.member->type->size;
                 buffer.data.strings.resize(n);
                 for (size_t i = 0; i < n; ++i) {

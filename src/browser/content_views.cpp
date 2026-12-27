@@ -1,5 +1,6 @@
 #include "browser/content_views.hpp"
 
+#include "browser/array_ui.hpp"
 #include "browser/attribute_ui.hpp"
 #include "browser/compound_ui.hpp"
 #include "browser/heatmap_ui.hpp"
@@ -72,6 +73,13 @@ void draw_dataset_view(app::App &app, doc::FileSession &session) {
     }
     ImGui::Separator();
 
+    // H04-5: independent Array viewer; never enters ordinary numeric paging /
+    // curve / heatmap paths even when the base type is numeric.
+    if (info.type.type_class == core::TypeClass::Array) {
+        draw_array_dataset_view(app, session);
+        ImGui::PopID();
+        return;
+    }
     // H04-4: Compound has its own viewer and never enters ordinary numeric
     // paging / curve / heatmap paths.
     if (info.type.type_class == core::TypeClass::Compound) {

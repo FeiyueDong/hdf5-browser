@@ -372,11 +372,9 @@ void draw_compound_fields_detail(app::App &app, const core::CompoundRead &read,
             }
             ImGui::TableNextColumn();
             std::string display;
-            std::string copy_value;
             if (field && record_offset < field->data.size()) {
                 const size_t idx = static_cast<size_t>(record_offset);
-                display = viewer::compound_cell_display(field->type, field->data, idx);
-                copy_value = viewer::compound_cell_tsv(field->type, field->data, idx);
+                display = viewer::compound_cell_detail(field->type, field->data, idx);
             }
             if (display.empty()) {
                 text_muted("（空字符串）");
@@ -389,7 +387,9 @@ void draw_compound_fields_detail(app::App &app, const core::CompoundRead &read,
                 ImGui::TableNextColumn();
                 if (field) {
                     if (ImGui::SmallButton("复制##copy_cell")) {
-                        app.copy_text(copy_value, "字段 " + name + " 的单元格值");
+                        const size_t idx = static_cast<size_t>(record_offset);
+                        app.copy_text(viewer::compound_cell_tsv(field->type, field->data, idx),
+                                      "字段 " + name + " 的单元格值");
                     }
                 }
             }
@@ -417,17 +417,20 @@ void draw_compound_read_body(app::App &app, app::CompoundUiDraft &draft,
 
     if (scalar) {
         ImGui::Spacing();
-        const std::string copy_all = viewer::compound_rows_tsv(read, display_fields, 0);
-        copy_button(app, "复制记录 TSV", copy_all,
-                    "标量 Compound 记录（" + copy_context + "）",
-                    "以制表符分隔复制所选字段；字符串中的制表符/换行/引号/反斜杠会明确转义。");
+        if (ImGui::Button("复制记录 TSV##compound_copy_scalar")) {
+            app.copy_text(viewer::compound_rows_tsv(read, display_fields, 0),
+                          "标量 Compound 记录（" + copy_context + "）");
+        }
+        if (ImGui::IsItemHovered()) {
+            wrapped_tooltip("以制表符分隔复制所选字段；Array 字段占据一个字段并复制完整数组，"
+                            "字符串中的制表符/换行/引号/反斜杠会明确转义。");
+        }
         ImGui::Separator();
         draw_compound_fields_detail(app, read, display_fields, 0, true);
         return;
     }
 
     const uint64_t rows = read.count;
-    const std::string tsv = viewer::compound_rows_tsv(read, display_fields, read.start);
     const uint64_t end = read.start + rows;
     const bool full = read.start == 0 && rows == total_records;
     ImGui::TextColored(muted_color(),
@@ -437,10 +440,16 @@ void draw_compound_read_body(app::App &app, app::CompoundUiDraft &draft,
                        viewer::format_count(rows).c_str(),
                        viewer::format_count(total_records).c_str(),
                        full ? "（完整 Dataset/属性）" : "（当前页）");
-    copy_button(app, "复制当前页 TSV", tsv,
-                "当前表格 " + viewer::format_count(rows) + " 条记录（TSV，" + copy_context + "）",
-                "列按当前字段显示顺序；类型感知格式与界面一致；字符串中的制表符、换行、"
-                "引号与反斜杠使用双引号包裹并转义（\\t \\n \\r \\\\ \\\"），不改变底层值。");
+    if (ImGui::Button("复制当前页 TSV##compound_copy_page")) {
+        app.copy_text(viewer::compound_rows_tsv(read, display_fields, read.start),
+                      "当前表格 " + viewer::format_count(rows) + " 条记录（TSV，" +
+                          copy_context + "）");
+    }
+    if (ImGui::IsItemHovered()) {
+        wrapped_tooltip("列按当前字段显示顺序；类型感知格式与界面一致；Array 字段占据一个 TSV "
+                        "字段并复制完整数组；字符串中的制表符、换行、引号与反斜杠使用双引号包裹"
+                        "并转义，不改变底层值。");
+    }
     ImGui::Separator();
 
     const float visible_rows = static_cast<float>(std::min<uint64_t>(rows, 14));
@@ -492,10 +501,8 @@ void draw_compound_read_body(app::App &app, app::CompoundUiDraft &draft,
                     ImGui::TableNextColumn();
                     const auto *field = find_read_field(read, name);
                     std::string display;
-                    std::string tsv_cell;
                     if (field && row < field->data.size()) {
                         display = viewer::compound_cell_display(field->type, field->data, row);
-                        tsv_cell = viewer::compound_cell_tsv(field->type, field->data, row);
                     }
                     ImGui::PushID(name.c_str());
                     if (display.empty() && field &&
@@ -505,8 +512,8 @@ void draw_compound_read_body(app::App &app, app::CompoundUiDraft &draft,
                         ImGui::TextUnformatted(display.c_str());
                     }
                     if (ImGui::BeginPopupContextItem("compound_cell_ctx")) {
-                        if (ImGui::MenuItem("复制此单元格")) {
-                            app.copy_text(tsv_cell,
+                        if (field && ImGui::MenuItem("复制此单元格（完整）")) {
+                            app.copy_text(viewer::compound_cell_tsv(field->type, field->data, row),
                                           "记录 " + std::to_string(read.start + row) +
                                               " 字段 " + name);
                         }

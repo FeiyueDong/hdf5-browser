@@ -100,6 +100,10 @@ ContentPlan plan_dataset_content(const core::DatasetInfo &info, const AppSetting
         return failure_plan(ContentPresentation::Property, ReadState::Unsupported,
                             "Compound 复合数据使用独立 Compound Viewer，不进入普通数值/字符串视图。");
     }
+    if (type.type_class == core::TypeClass::Array) {
+        return failure_plan(ContentPresentation::Property, ReadState::Unsupported,
+                            "Array 数组数据类型使用独立 Array Viewer，不进入普通数值/字符串视图。");
+    }
     const auto value_kind = core::supported_value_kind(type);
     if (!value_kind) {
         return failure_plan(ContentPresentation::Property, ReadState::Unsupported,
@@ -237,6 +241,10 @@ ContentPlan plan_dataset_preview(const core::DatasetInfo &info, const AppSetting
         return failure_plan(ContentPresentation::Property, ReadState::Unsupported,
                             "Compound 复合数据使用独立 Compound Viewer 预览。");
     }
+    if (type.type_class == core::TypeClass::Array) {
+        return failure_plan(ContentPresentation::Property, ReadState::Unsupported,
+                            "Array 数组数据类型使用独立 Array Viewer 预览。");
+    }
     const auto value_kind = core::supported_value_kind(type);
     if (!value_kind) {
         return failure_plan(ContentPresentation::Property, ReadState::Unsupported,
@@ -325,6 +333,10 @@ ContentPlan plan_attribute_content(const core::AttributeInfo &info, bool explici
     if (type.type_class == core::TypeClass::Compound) {
         return failure_plan(ContentPresentation::Property, ReadState::Unsupported,
                             "Compound 属性使用独立 Compound 模型与视图读取。");
+    }
+    if (type.type_class == core::TypeClass::Array) {
+        return failure_plan(ContentPresentation::Property, ReadState::Unsupported,
+                            "Array 属性使用独立 Array 模型与视图读取。");
     }
     const auto value_kind = core::supported_value_kind(type);
     if (!value_kind) {

@@ -324,6 +324,44 @@ std::string format_count(uint64_t value) {
 
 namespace {
 
+void append_type_signature(const core::TypeInfo &type, std::string &out, int depth) {
+    if (depth > 32) {
+        out += "trunc;";
+        return;
+    }
+    out += "C" + std::to_string(static_cast<int>(type.type_class)) + ';';
+    out += "S" + std::to_string(type.size) + (type.size_known ? "k" : "u") + ';';
+    out += "v" + std::to_string(type.variable_length ? 1 : 0) + ';';
+    out += "g" + std::to_string(static_cast<int>(type.sign)) + ';';
+    out += "o" + std::to_string(static_cast<int>(type.order)) + ';';
+    out += "p" + std::to_string(type.precision) + "b" + std::to_string(type.bit_offset) + ';';
+    out += "r" + std::to_string(static_cast<int>(type.str_pad)) + '/';
+    out += std::to_string(static_cast<int>(type.cset)) + ';';
+    out += "t" + std::to_string(type.truncated ? 1 : 0) + ';';
+    out += "op" + std::to_string(type.opaque_tag_known ? 1 : 0) + ':' +
+           std::to_string(type.opaque_tag.size()) + ':' + type.opaque_tag + ';';
+    out += "e" + std::to_string(type.enum_members.size()) + ':';
+    for (const auto &member : type.enum_members) {
+        out += std::to_string(member.name.size()) + ':' + member.name + '=';
+        for (uint8_t byte : member.raw_value) out += std::to_string(byte) + ',';
+        out += ';';
+    }
+    out += "a" + std::to_string(type.array_dims.size()) + ':';
+    for (uint64_t dim : type.array_dims) out += std::to_string(dim) + ',';
+    out += ";m" + std::to_string(type.members.size()) + ':';
+    for (const auto &member : type.members) {
+        out += std::to_string(member.name.size()) + ':' + member.name + '@' +
+               std::to_string(member.offset) + '=';
+        if (member.type) append_type_signature(*member.type, out, depth + 1);
+        out += ';';
+    }
+    if (type.super) {
+        out += "u=";
+        append_type_signature(*type.super, out, depth + 1);
+    }
+    out += ';';
+}
+
 bool enum_base_is_standard(const core::TypeInfo &base_type) {
     if (base_type.type_class != core::TypeClass::Integer) return false;
     if (!base_type.size_known || base_type.bit_offset != 0) return false;
@@ -404,6 +442,12 @@ std::string format_enum_u64(const core::TypeInfo &type, uint64_t value) {
 }
 
 } // namespace
+
+std::string type_signature(const core::TypeInfo &type) {
+    std::string out;
+    append_type_signature(type, out, 0);
+    return out;
+}
 
 std::string enum_member_value_text(const core::EnumMember &member, const core::TypeInfo &base_type) {
     if (enum_base_is_standard(base_type)) {

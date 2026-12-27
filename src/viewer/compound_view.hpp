@@ -75,6 +75,12 @@ uint64_t compound_last_start(const Paged1DNav &nav);
 // Type-aware formatting shared by the table, record detail, copy and tests.
 std::string compound_cell_display(const core::TypeInfo &type, const core::DataBuffer &buffer,
                                   size_t index);
+// Record detail display: Array fields show the bounded vector/matrix/slice
+// detail; scalar fields reuse compound_cell_display.
+std::string compound_cell_detail(const core::TypeInfo &type, const core::DataBuffer &buffer,
+                                 size_t index);
+// Full untruncated cell value used for copy/TSV (Array fields flatten all base
+// values in C order; scalar fields keep existing type-aware semantics).
 std::string compound_cell_value(const core::TypeInfo &type, const core::DataBuffer &buffer,
                                 size_t index);
 // Escapes tabs, CR/LF, NUL and quotes/backslashes; wraps in double quotes only

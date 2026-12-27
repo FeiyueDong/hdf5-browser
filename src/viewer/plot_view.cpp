@@ -143,7 +143,8 @@ PlotPlan plan_error(ReadState state, std::string message) {
 bool supports_plot_view(const core::DatasetInfo &info) {
     if (info.content_read_blocked) return false;
     if (info.type.type_class == core::TypeClass::Enum ||
-        info.type.type_class == core::TypeClass::Compound) {
+        info.type.type_class == core::TypeClass::Compound ||
+        info.type.type_class == core::TypeClass::Array) {
         return false;
     }
     const auto kind = core::supported_value_kind(info.type);
@@ -277,6 +278,10 @@ PlotPlan plan_plot_data(const core::DatasetInfo &info, const PlotViewState &stat
     if (info.type.type_class == core::TypeClass::Compound) {
         return plan_error(ReadState::Unsupported,
                           "Compound 复合数据暂不支持曲线视图（请使用独立 Compound 记录表格）。");
+    }
+    if (info.type.type_class == core::TypeClass::Array) {
+        return plan_error(ReadState::Unsupported,
+                          "Array 数组数据类型暂不支持曲线视图（请使用独立 Array Viewer）。");
     }
     const auto value_kind = core::supported_value_kind(info.type);
     if (!value_kind || !is_numeric_value_kind(*value_kind)) {

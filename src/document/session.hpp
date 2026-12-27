@@ -2,6 +2,7 @@
 
 #include "core/file.hpp"
 #include "core/model.hpp"
+#include "viewer/array_view.hpp"
 #include "viewer/compound_view.hpp"
 #include "viewer/content.hpp"
 #include "viewer/heatmap_view.hpp"
@@ -84,6 +85,11 @@ struct DatasetViewState {
     viewer::CompoundViewState compound;
     viewer::CompoundPlan compound_plan;
     core::CompoundRead compound_read;
+    // H04-5 independent Array view state and latest plan/read result.
+    viewer::ArrayViewState array;
+    viewer::ArrayPlan array_plan;
+    core::DataRead array_read;
+    bool array_read_attempted = false;
 };
 
 struct PlotCacheEntry {
@@ -181,6 +187,16 @@ public:
                                            const viewer::CompoundViewState &requested,
                                            std::string &error);
 
+    // H04-5 independent Array view state. Reuses the shared read cache; page
+    // state (page_size/record_start) lives in the Dataset view LRU.
+    bool set_array_view_state(const viewer::ArrayViewState &requested, std::string &error);
+    const viewer::ArrayAttributeViewState &array_attribute_view(
+        const std::string &object_path, const core::AttributeInfo &attr);
+    bool set_array_attribute_view_state(const std::string &object_path,
+                                        const core::AttributeInfo &attr,
+                                        const viewer::ArrayAttributeViewState &requested,
+                                        std::string &error);
+
     // H04-1 curve view. Mode/request updates never read HDF5; plot data is
     // built lazily by ensure_plot_data and cached separately from read data.
     bool set_dataset_view_mode(viewer::DatasetViewMode mode, std::string &error);
@@ -249,6 +265,12 @@ public:
     const ReadCacheEntry &read_compound_attribute_cached(
         const std::string &object_path, const std::string &attribute_name,
         const core::CompoundSelection &selection, const core::ReadLimits &limits);
+    const ReadCacheEntry &read_array_dataset_cached(const std::string &path,
+                                                    const core::DataSelection &selection,
+                                                    const core::ReadLimits &limits);
+    const ReadCacheEntry &read_array_attribute_cached(const std::string &object_path,
+                                                      const std::string &attribute_name,
+                                                      const core::ReadLimits &limits);
 
 private:
     FileSession(std::unique_ptr<core::File> file, std::string file_path,
@@ -327,6 +349,7 @@ private:
     std::unordered_map<std::string, AttributePreviewCacheEntry> attribute_preview_cache_;
     std::unordered_map<std::string, AttributeState> attribute_states_;
     std::unordered_map<std::string, viewer::CompoundViewState> compound_attr_views_;
+    std::unordered_map<std::string, viewer::ArrayAttributeViewState> array_attr_views_;
     SessionStats stats_;
 
     // Data read cache.

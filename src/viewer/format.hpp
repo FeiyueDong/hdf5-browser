@@ -19,6 +19,9 @@ std::string layout_label(core::DatasetLayout layout);
 std::string link_kind_label(core::LinkKind kind);
 std::string object_kind_label(core::ObjectKind kind);
 std::string read_state_label(core::ReadState state);
+// Stable full type signature (class, sizes, metadata, Enum members, Array dims,
+// super types and Compound member names/offsets/order) used by read caches.
+std::string type_signature(const core::TypeInfo &type);
 
 std::string format_int64(int64_t value);
 std::string format_uint64(uint64_t value);

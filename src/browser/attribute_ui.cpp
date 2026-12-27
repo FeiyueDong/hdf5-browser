@@ -1,5 +1,6 @@
 #include "browser/attribute_ui.hpp"
 
+#include "browser/array_ui.hpp"
 #include "browser/compound_ui.hpp"
 #include "browser/theme.hpp"
 #include "browser/value_views.hpp"
@@ -272,11 +273,12 @@ void draw_attribute_dialog(app::App &app) {
     ImGui::Separator();
 
     const bool is_compound = attr->type.type_class == core::TypeClass::Compound;
+    const bool is_array = attr->type.type_class == core::TypeClass::Array;
     const viewer::ContentPlan base_plan =
-        is_compound ? viewer::ContentPlan{}
-                    : viewer::plan_attribute_content(*attr, true, false);
+        (is_compound || is_array) ? viewer::ContentPlan{}
+                                  : viewer::plan_attribute_content(*attr, true, false);
     const bool vlen_needs_explicit =
-        !is_compound && base_plan.pre_state == core::ReadState::NeedsExplicit &&
+        !is_compound && !is_array && base_plan.pre_state == core::ReadState::NeedsExplicit &&
         base_plan.requires_explicit && !dialog.explicit_granted;
     if (vlen_needs_explicit) {
         ImGui::PushStyleColor(ImGuiCol_Text, warning_color());
@@ -299,6 +301,8 @@ void draw_attribute_dialog(app::App &app) {
     ImGui::BeginChild("##attr_content", ImVec2(0.0f, content_height), ImGuiChildFlags_Borders);
     if (is_compound) {
         draw_compound_attribute_content(app, *session, dialog, *attr);
+    } else if (is_array) {
+        draw_array_attribute_content(app, *session, dialog, *attr);
     } else if (vlen_needs_explicit) {
         draw_info_box("##attr_not_read", "该可变长度属性尚未读取；点击上方“读取内容（显式请求）”后加载。");
     } else {

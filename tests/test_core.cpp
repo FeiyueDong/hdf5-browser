@@ -6,6 +6,7 @@
 #include "document/session.hpp"
 #include "platform/path.hpp"
 #include "platform/settings_file.hpp"
+#include "viewer/array_view.hpp"
 #include "viewer/compound_view.hpp"
 #include "viewer/content.hpp"
 #include "viewer/format.hpp"
@@ -21,6 +22,7 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -735,7 +737,9 @@ void test_containers_file() {
         CHECK_U64(entry->dataset->space.element_count, 2); // Dataset shape is (2,), not [2,3]
         const DataRead read = read_dataset(file, "/array_dtype_ds",
                                            full_selection(entry->dataset->space), ReadLimits{});
-        CHECK(read.state == ReadState::Unsupported);
+        CHECK(read.state == ReadState::Success);
+        CHECK(read.data.kind == ValueKind::Float32);
+        CHECK_U64(read.data.f32.size(), 12); // 2 external elements x 2x3 internal Array
 
         const ObjectEntry *named = find_entry(listing, "named_compound");
         CHECK(named && named->kind == ObjectKind::NamedDatatype && named->named_type);
@@ -1522,6 +1526,29 @@ std::vector<uint8_t> int_bytes(uint64_t raw, size_t size, bool big) {
         }
     }
     return out;
+}
+
+core::TypeInfo make_array_type(core::TypeInfo super, std::vector<uint64_t> dims) {
+    core::TypeInfo type;
+    type.type_class = core::TypeClass::Array;
+    type.super = std::make_shared<core::TypeInfo>(std::move(super));
+    type.array_dims = std::move(dims);
+    uint64_t count = 1;
+    for (uint64_t d : type.array_dims) {
+        uint64_t next = 0;
+        if (!core::checked_mul_u64(count, d, next)) {
+            count = 0;
+            break;
+        }
+        count = next;
+    }
+    const uint64_t base = type.super->size_known ? static_cast<uint64_t>(type.super->size) : 0;
+    uint64_t total = 0;
+    if (count != 0 && base != 0 && core::checked_mul_u64(count, base, total)) {
+        type.size = static_cast<size_t>(total);
+        type.size_known = true;
+    }
+    return type;
 }
 
 void test_enum_model() {
@@ -2696,7 +2723,15 @@ void test_compound_model() {
         return analyze_compound_member(*compound.members[index].type).reason;
     };
     CHECK(reason_for(7).find("嵌套 Compound") != std::string::npos);
-    CHECK(reason_for(8).find("H5T_ARRAY") != std::string::npos);
+    {
+        const auto s = analyze_compound_member(*compound.members[8].type);
+        CHECK(s.readable && s.is_array && s.kind == ValueKind::Float32 &&
+              !s.special_decode);
+        CHECK_U64(s.values_per_record, 3);
+        CHECK_U64(s.memory_element_size, 4);
+        CHECK_U64(s.memory_size, 12);
+        CHECK_U64(s.result_size, 12);
+    }
     CHECK(reason_for(9).find("Vlen") != std::string::npos);
     CHECK(reason_for(10).find("HDF5 Reference") != std::string::npos);
     CHECK(reason_for(11).find("Opaque") != std::string::npos);
@@ -2706,10 +2741,12 @@ void test_compound_model() {
     CHECK(reason_for(15).find("非标准基础类型") != std::string::npos);
 
     const auto defaults = compound_default_fields(compound);
-    CHECK_U64(defaults.size(), 7);
+    CHECK_U64(defaults.size(), 8);
     CHECK_TEXT(defaults[0], "i32");
     CHECK_TEXT(defaults[6], "label");
+    CHECK_TEXT(defaults[7], "accel");
     CHECK(compound_field_is_supported(compound, "state"));
+    CHECK(compound_field_is_supported(compound, "accel"));
     CHECK(!compound_field_is_supported(compound, "position"));
     CHECK(!compound_field_is_supported(compound, "unknown"));
 
@@ -2733,13 +2770,13 @@ void test_compound_model() {
 
     // View state operations.
     CompoundViewState state = default_compound_view_state(compound);
-    CHECK_U64(state.fields.size(), 7);
+    CHECK_U64(state.fields.size(), 8);
     CHECK_U64(state.page_size, default_settings().display.page_1d_default_elements);
     {
         CompoundViewState next = state;
         std::string error;
         CHECK(set_compound_field_selected(compound, next, "i32", false, error));
-        CHECK_U64(next.fields.size(), 6);
+        CHECK_U64(next.fields.size(), 7);
         CHECK(std::find(next.fields.begin(), next.fields.end(), "i32") == next.fields.end());
         CHECK(set_compound_field_selected(compound, next, "i32", true, error));
         CHECK_TEXT(next.fields.back(), "i32");
@@ -2757,10 +2794,10 @@ void test_compound_model() {
         compound_clear_fields(next);
         CHECK(next.fields.empty());
         compound_select_all(compound, next);
-        CHECK_U64(next.fields.size(), 7);
+        CHECK_U64(next.fields.size(), 8);
         CHECK_TEXT(next.fields[0], "i32");
         compound_reset_fields(compound, next);
-        CHECK_U64(next.fields.size(), 7);
+        CHECK_U64(next.fields.size(), 8);
         CHECK(move_compound_field(next, 1, -1));
         CHECK_TEXT(next.fields[0], "u64");
         CHECK_TEXT(next.fields[1], "i32");
@@ -2797,9 +2834,10 @@ void test_compound_model() {
         CHECK_U64(plan.start, 0);
         CHECK_U64(plan.count, 1000);
         // i32(4->8) + u64(8->8) + f32(4->4) + f64(8->8) + enum(4->8)*2 + str(12->12)
-        CHECK_U64(plan.record_size, 4 + 8 + 4 + 8 + 4 + 8 + 12);
+        // + Array<Float32>[3](12->12)
+        CHECK_U64(plan.record_size, 4 + 8 + 4 + 8 + 4 + 8 + 12 + 12);
         CHECK_U64(plan.temporary_bytes, 1000 * plan.record_size);
-        CHECK_U64(plan.final_bytes, 1000 * (8 + 8 + 4 + 8 + 8 + 8 + 12));
+        CHECK_U64(plan.final_bytes, 1000 * (8 + 8 + 4 + 8 + 8 + 8 + 12 + 12));
 
         CompoundViewState empty = st;
         compound_clear_fields(empty);
@@ -2849,15 +2887,15 @@ void test_compound_model() {
         const CompoundViewState st = default_compound_view_state(compound);
         AppSettings cfg = default_settings();
         cfg.resource.attr_preview_elements = 2;
-        cfg.resource.attr_explicit_elements = 4;
+        cfg.resource.attr_explicit_elements = 9; // 3 records x Array[3] internal values
         const auto preview = plan_compound_attribute(attr, st, false, cfg);
         CHECK(preview.state == ReadState::NeedsExplicit);
         CHECK(!preview.read_allowed);
         const auto explicit_ok = plan_compound_attribute(attr, st, true, cfg);
         CHECK(explicit_ok.state == ReadState::Success && explicit_ok.read_allowed);
-        cfg.resource.attr_explicit_elements = 2;
+        cfg.resource.attr_explicit_elements = 8;
         CHECK(plan_compound_attribute(attr, st, true, cfg).state == ReadState::OverBudget);
-        cfg.resource.attr_explicit_elements = 4;
+        cfg.resource.attr_explicit_elements = 9;
         cfg.resource.attr_explicit_bytes = explicit_ok.total_bytes - 1;
         CHECK(plan_compound_attribute(attr, st, true, cfg).state == ReadState::OverBudget);
 
@@ -3324,7 +3362,7 @@ void test_compounds_file() {
         if (status) CHECK_TEXT(compound_cell_value(status->type, status->data, 2), "Critical (2)");
 
         const std::vector<std::pair<std::string, std::string>> rejected = {
-            {"position", "嵌套 Compound"}, {"accel", "H5T_ARRAY"},
+            {"position", "嵌套 Compound"},
             {"opaque_payload", "Opaque"}, {"bits", "Bitfield"},
             {"odd_int", "非标准整数"}, {"odd_enum", "非标准基础类型"}};
         for (const auto &item : rejected) {
@@ -3333,7 +3371,22 @@ void test_compounds_file() {
             CHECK(bad.message.find(item.second) != std::string::npos);
             CHECK(bad.fields.empty());
         }
-        CHECK(compound_default_fields(info.type).size() == 3);
+        CHECK(compound_default_fields(info.type).size() == 4);
+        const auto with_accel = read_c("/unsupported_mixed", {0, 3, {"id", "accel"}});
+        CHECK(with_accel.state == ReadState::Success);
+        const auto *accel = find_compound_field(with_accel, "accel");
+        CHECK(accel && accel->type.type_class == TypeClass::Array);
+        CHECK(accel && accel->data.kind == ValueKind::Float32);
+        CHECK(accel && accel->data.f32.size() == 9);
+        if (accel && accel->data.f32.size() == 9) {
+            for (int r = 0; r < 3; ++r) {
+                CHECK_DOUBLE(accel->data.f32[static_cast<size_t>(r) * 3], 1.0);
+                CHECK_DOUBLE(accel->data.f32[static_cast<size_t>(r) * 3 + 1], 2.0);
+                CHECK_DOUBLE(accel->data.f32[static_cast<size_t>(r) * 3 + 2], 3.0);
+            }
+            CHECK_TEXT(compound_cell_display(accel->type, accel->data, 0), "[1, 2, 3]");
+            CHECK_TEXT(compound_cell_value(accel->type, accel->data, 1), "[1, 2, 3]");
+        }
     }
     {
         const auto info = describe_dataset("/unsupported_vlen_ref");
@@ -3989,7 +4042,7 @@ void test_compound_session() {
             CHECK(p.kind == PreviewKind::Compound);
             CHECK(p.text.find("id=99") != std::string::npos);
             CompoundViewState state = session->compound_attribute_view("/group_attrs", *mixed);
-            CHECK_U64(state.fields.size(), 3);
+            CHECK_U64(state.fields.size(), 4);
             std::string err;
             CHECK(!set_compound_field_selected(mixed->type, state, "position", true, err));
             CHECK(err.find("嵌套 Compound") != std::string::npos);
@@ -8051,6 +8104,1978 @@ void test_heatmap_model_and_session() {
     }
 }
 
+
+void test_array_model() {
+    using namespace h5b::core;
+    using namespace h5b::viewer;
+
+    // Checked helpers: layout validation, offsets and flat indexing.
+    {
+        TypeInfo i32 = make_int_type(4, true);
+        CHECK(supported_value_kind(i32).has_value());
+        TypeInfo arr = make_array_type(i32, {3});
+        uint64_t vpe = 0;
+        CHECK(array_values_per_element(arr, vpe));
+        CHECK_U64(vpe, 3);
+        CHECK(arr.size_known && arr.size == 12);
+        uint64_t offset = 0;
+        CHECK(array_element_byte_offset(arr, 2, offset));
+        CHECK_U64(offset, 8);
+        CHECK(!array_element_byte_offset(arr, 3, offset));
+        uint64_t flat = 0;
+        CHECK(value_flat_index(arr, 5, 2, flat));
+        CHECK_U64(flat, 17);
+        CHECK(!value_flat_index(arr, 5, 3, flat));
+        CHECK(!value_flat_index(arr, UINT64_MAX, 2, flat));
+        TypeInfo scalar = make_int_type(4, true);
+        CHECK(type_values_per_record(scalar, vpe));
+        CHECK_U64(vpe, 1);
+        CHECK(value_flat_index(scalar, 9, 0, flat));
+        CHECK_U64(flat, 9);
+        CHECK(!value_flat_index(scalar, 9, 1, flat));
+        CHECK(!supported_value_kind(arr).has_value());
+
+        uint64_t bad = 0;
+        TypeInfo not_array = make_int_type(4, true);
+        CHECK(!array_values_per_element(not_array, bad));
+        TypeInfo truncated = arr;
+        truncated.truncated = true;
+        CHECK(!array_values_per_element(truncated, bad));
+        TypeInfo no_super = arr;
+        no_super.super.reset();
+        CHECK(!array_values_per_element(no_super, bad));
+        TypeInfo super_trunc = arr;
+        super_trunc.super->truncated = true;
+        CHECK(!array_values_per_element(super_trunc, bad));
+        TypeInfo no_dims = arr;
+        no_dims.array_dims.clear();
+        CHECK(!array_values_per_element(no_dims, bad));
+        TypeInfo zero_dim = arr;
+        zero_dim.array_dims = {0, 3};
+        CHECK(!array_values_per_element(zero_dim, bad));
+        TypeInfo overflow_dims = arr;
+        overflow_dims.array_dims = {UINT64_MAX, 2};
+        CHECK(!array_values_per_element(overflow_dims, bad));
+        TypeInfo mismatch = arr;
+        mismatch.size = 13;
+        CHECK(!array_values_per_element(mismatch, bad));
+        TypeInfo unknown_size = arr;
+        unknown_size.size_known = false;
+        CHECK(!array_values_per_element(unknown_size, bad));
+        std::string reason;
+        CHECK(!validate_array_layout(mismatch, bad, &reason));
+        CHECK(!reason.empty());
+    }
+
+    // Array base type support analysis and concrete unsupported reasons.
+    {
+        for (size_t width : {size_t{1}, size_t{2}, size_t{4}, size_t{8}}) {
+            for (bool is_signed : {true, false}) {
+                TypeInfo base = make_int_type(width, is_signed);
+                TypeInfo arr = make_array_type(base, {2, 3});
+                const ArraySupport s = analyze_array_type(arr);
+                CHECK(s.readable);
+                CHECK(s.kind == (is_signed ? ValueKind::Int64 : ValueKind::UInt64));
+                CHECK_U64(s.values_per_element, 6);
+                CHECK_U64(s.memory_element_size, width);
+                CHECK_U64(s.memory_size, width * 6);
+                CHECK_U64(s.result_slot_size, sizeof(int64_t));
+                CHECK_U64(s.result_size, 6 * sizeof(int64_t));
+                CHECK(!s.special_decode && !s.is_string);
+            }
+        }
+        {
+            TypeInfo f32 = make_array_type(make_float_type(4), {3});
+            const ArraySupport s = analyze_array_type(f32);
+            CHECK(s.readable && s.kind == ValueKind::Float32);
+            CHECK_U64(s.memory_element_size, 4);
+            CHECK_U64(s.result_slot_size, 4);
+            CHECK_U64(s.result_size, 12);
+            TypeInfo f64 = make_array_type(make_float_type(8), {2});
+            CHECK(analyze_array_type(f64).kind == ValueKind::Float64);
+        }
+        {
+            TypeInfo enum_type = make_enum_type(
+                make_int_type(4, false),
+                {{"A", int_bytes(0, 4, false)}, {"B", int_bytes(UINT64_MAX, 4, false)}});
+            TypeInfo arr = make_array_type(enum_type, {4});
+            const ArraySupport s = analyze_array_type(arr);
+            CHECK(s.readable && s.kind == ValueKind::UInt64 && s.special_decode);
+            CHECK_U64(s.memory_element_size, 4);
+            CHECK_U64(s.result_size, 4 * sizeof(uint64_t));
+        }
+        {
+            TypeInfo str = make_string_type(8, false, StringCset::Utf8, StringPad::SpacePad);
+            TypeInfo arr = make_array_type(str, {2, 3});
+            const ArraySupport s = analyze_array_type(arr);
+            CHECK(s.readable && s.kind == ValueKind::String && s.special_decode && s.is_string);
+            CHECK_U64(s.memory_element_size, 8);
+            CHECK_U64(s.string_element_size, 8);
+            CHECK_U64(s.result_slot_size, 8 + sizeof(std::string));
+            CHECK_U64(s.result_size, 6 * (8 + sizeof(std::string)));
+        }
+        auto reason_for = [](TypeInfo arr) { return analyze_array_type(arr).reason; };
+        {
+            TypeInfo nested = make_array_type(make_array_type(make_float_type(4), {2}), {3});
+            CHECK(reason_for(nested).find("嵌套 Array") != std::string::npos);
+            TypeInfo comp = make_compound_type(8, {{"x", make_float_type(4)},
+                                                   {"y", make_float_type(4)}});
+            CHECK(reason_for(make_array_type(comp, {2})).find("Compound") != std::string::npos);
+            TypeInfo vlen;
+            vlen.type_class = TypeClass::Vlen;
+            vlen.variable_length = true;
+            vlen.size = 16;
+            vlen.size_known = true;
+            vlen.super = std::make_shared<TypeInfo>(make_int_type(4, true));
+            CHECK(reason_for(make_array_type(vlen, {2})).find("Vlen") != std::string::npos);
+            CHECK(reason_for(make_array_type(make_string_type(8, true), {2}))
+                      .find("可变长度字符串") != std::string::npos);
+            TypeInfo ref;
+            ref.type_class = TypeClass::Reference;
+            ref.size = 8;
+            ref.size_known = true;
+            CHECK(reason_for(make_array_type(ref, {2})).find("Reference") != std::string::npos);
+            TypeInfo opaque;
+            opaque.type_class = TypeClass::Opaque;
+            opaque.size = 4;
+            opaque.size_known = true;
+            CHECK(reason_for(make_array_type(opaque, {2})).find("Opaque") != std::string::npos);
+            TypeInfo bits;
+            bits.type_class = TypeClass::Bitfield;
+            bits.size = 1;
+            bits.size_known = true;
+            bits.precision = 8;
+            CHECK(reason_for(make_array_type(bits, {2})).find("Bitfield") != std::string::npos);
+            TypeInfo time_type;
+            time_type.type_class = TypeClass::Time;
+            time_type.size = 4;
+            time_type.size_known = true;
+            CHECK(reason_for(make_array_type(time_type, {2})).find("Time") != std::string::npos);
+            TypeInfo complex;
+            complex.type_class = TypeClass::Complex;
+            complex.size = 8;
+            complex.size_known = true;
+            CHECK(reason_for(make_array_type(complex, {2})).find("Complex") != std::string::npos);
+            TypeInfo odd_int = make_int_type(2, true);
+            odd_int.precision = 12;
+            CHECK(reason_for(make_array_type(odd_int, {2})).find("非标准整数") !=
+                  std::string::npos);
+            TypeInfo odd_float = make_float_type(4);
+            odd_float.precision = 16;
+            CHECK(reason_for(make_array_type(odd_float, {2})).find("非标准浮点") !=
+                  std::string::npos);
+            TypeInfo odd_enum = make_enum_type(odd_int, {{"A", int_bytes(0, 2, false)}});
+            CHECK(reason_for(make_array_type(odd_enum, {2})).find("非标准基础类型") !=
+                  std::string::npos);
+            TypeInfo bad_enum;
+            bad_enum.type_class = TypeClass::Enum;
+            bad_enum.size = 4;
+            bad_enum.size_known = true;
+            CHECK(reason_for(make_array_type(bad_enum, {2})).find("非标准基础类型") !=
+                  std::string::npos);
+        }
+        {
+            TypeInfo compound = make_compound_type(
+                20, {{"i", make_int_type(4, true)},
+                     {"a", make_array_type(make_float_type(4), {3})},
+                     {"s", make_array_type(
+                               make_string_type(8, false, StringCset::Utf8, StringPad::NullPad),
+                               {2})}});
+            const auto si = analyze_compound_member(*compound.members[0].type);
+            CHECK(si.readable && !si.is_array && si.values_per_record == 1);
+            const auto sa = analyze_compound_member(*compound.members[1].type);
+            CHECK(sa.readable && sa.is_array && sa.kind == ValueKind::Float32);
+            CHECK_U64(sa.values_per_record, 3);
+            CHECK_U64(sa.memory_size, 12);
+            CHECK_U64(sa.result_size, 12);
+            const auto ss = analyze_compound_member(*compound.members[2].type);
+            CHECK(ss.readable && ss.is_array && ss.kind == ValueKind::String);
+            CHECK_U64(ss.values_per_record, 2);
+            CHECK_U64(ss.memory_size, 16);
+            CHECK_U64(ss.result_size, 2 * (8 + sizeof(std::string)));
+            CompoundMemoryLayout layout;
+            CHECK(compute_compound_memory_layout(
+                {si.memory_size, sa.memory_size, ss.memory_size},
+                {si.result_size, sa.result_size, ss.result_size}, 10, layout));
+            CHECK_U64(layout.record_size, 4 + 12 + 16);
+            CHECK_U64(layout.temporary_bytes, 10 * 32);
+            CHECK_U64(layout.final_bytes,
+                      10 * (8 + 12 + 2 * (8 + static_cast<uint64_t>(sizeof(std::string)))));
+        }
+    }
+
+    // Formatting: summary/detail/full/TSV and bounded large-array previews.
+    {
+        TypeInfo arr = make_array_type(make_float_type(4), {2, 3});
+        DataBuffer data;
+        data.kind = ValueKind::Float32;
+        data.f32 = {1, 2, 3, 4, 5, 6};
+        CHECK_TEXT(array_shape_label(arr), "Array[2 × 3]");
+        CHECK_TEXT(format_array_summary(arr, data, 0), "Array[2 × 3]");
+        CHECK_TEXT(format_array_full(arr, data, 0), "[[1, 2, 3], [4, 5, 6]]");
+        const std::string detail = format_array_detail(arr, data, 0);
+        CHECK(detail.find("Array[2 × 3]") != std::string::npos);
+        CHECK(detail.find("[1, 2, 3]") != std::string::npos);
+        CHECK(detail.find("[4, 5, 6]") != std::string::npos);
+    }
+    {
+        TypeInfo arr = make_array_type(make_float_type(4), {3});
+        DataBuffer data;
+        data.kind = ValueKind::Float32;
+        data.f32 = {1.5f, -2.25f, 3.75f};
+        CHECK_TEXT(format_array_summary(arr, data, 0), "[1.5, -2.25, 3.75]");
+        CHECK_TEXT(format_array_full(arr, data, 0), "[1.5, -2.25, 3.75]");
+        CHECK(format_array_detail(arr, data, 0).find("[1.5, -2.25, 3.75]") !=
+              std::string::npos);
+    }
+    {
+        TypeInfo arr = make_array_type(make_float_type(4), {600});
+        DataBuffer data;
+        data.kind = ValueKind::Float32;
+        data.f32.resize(600);
+        for (size_t i = 0; i < 600; ++i) data.f32[i] = static_cast<float>(i);
+        const std::string summary = format_array_summary(arr, data, 0);
+        CHECK(summary.find("elements") != std::string::npos);
+        CHECK(summary.find("600") != std::string::npos);
+        CHECK(summary.find("…") == std::string::npos);
+        CHECK(summary.size() < 160);
+        const std::string detail = format_array_detail(arr, data, 0);
+        const std::string full = format_array_full(arr, data, 0);
+        CHECK(detail.find("仅显示前") != std::string::npos);
+        CHECK(detail.size() < full.size());
+        CHECK(full.find("599") != std::string::npos);
+    }
+    {
+        TypeInfo arr = make_array_type(make_float_type(4), {3, 5, 13});
+        DataBuffer data;
+        data.kind = ValueKind::Float32;
+        data.f32.resize(195);
+        for (size_t i = 0; i < 195; ++i) data.f32[i] = static_cast<float>(i);
+        CHECK_TEXT(array_shape_label(arr), "Array[3 × 5 × 13]");
+        CHECK_TEXT(format_array_summary(arr, data, 0), "Array[3 × 5 × 13]");
+        const std::string detail = format_array_detail(arr, data, 0);
+        CHECK(detail.find("Array[3 × 5 × 13]") != std::string::npos);
+        CHECK(detail.find("首个切片") != std::string::npos);
+        CHECK(detail.size() < 3000);
+    }
+    {
+        TypeInfo enum_type = make_enum_type(
+            make_int_type(4, true),
+            {{"Normal", int_bytes(0, 4, false)},
+             {"Critical", int_bytes(2, 4, false)},
+             {"Neg", int_bytes(static_cast<uint64_t>(-7), 4, false)}});
+        TypeInfo arr = make_array_type(enum_type, {4});
+        DataBuffer data;
+        data.kind = ValueKind::Int64;
+        data.i64 = {0, 2, 7, -7};
+        const std::string summary = format_array_summary(arr, data, 0);
+        CHECK(summary.find("Normal (0)") != std::string::npos);
+        CHECK(summary.find("Critical (2)") != std::string::npos);
+        CHECK(summary.find("未定义 (7)") != std::string::npos);
+        CHECK(summary.find("Neg (-7)") != std::string::npos);
+    }
+    {
+        TypeInfo str = make_string_type(8, false, StringCset::Utf8, StringPad::NullPad);
+        TypeInfo arr = make_array_type(str, {2});
+        DataBuffer data;
+        data.kind = ValueKind::String;
+        data.strings = {"a\tb", "q\"\\\n"};
+        const std::string summary = format_array_summary(arr, data, 0);
+        CHECK(summary.find('\t') == std::string::npos);
+        CHECK(summary.find('\n') == std::string::npos);
+        CHECK(summary.find("a\\tb") != std::string::npos);
+        const std::string full = format_array_full(arr, data, 0);
+        CHECK(full.find('\t') != std::string::npos);
+        const std::string tsv = array_cell_tsv(arr, data, 0);
+        CHECK(tsv.find('\t') == std::string::npos);
+        CHECK(tsv.find('\n') == std::string::npos);
+        CHECK(tsv.find("\\t") != std::string::npos);
+        CHECK(tsv.find("\\n") != std::string::npos);
+        CHECK(tsv.find("\\\"") != std::string::npos);
+        DataBuffer two;
+        two.kind = ValueKind::String;
+        two.strings = {"a\tb", "q\"\\\n", "x", "y"};
+        const std::string rows = array_rows_tsv(arr, two, 5, 2);
+        CHECK(rows.find("Index\tArray\n") == 0);
+        std::istringstream in(rows);
+        std::string line;
+        int lines = 0;
+        while (std::getline(in, line)) {
+            ++lines;
+            CHECK(std::count(line.begin(), line.end(), '\t') == 1);
+        }
+        CHECK(lines == 3);
+        CHECK(rows.find("5\t") != std::string::npos);
+        CHECK(rows.find("6\t") != std::string::npos);
+
+        TypeInfo compound = make_compound_type(8, {{"arr", arr}});
+        CHECK_TEXT(compound_cell_display(compound.members[0].type ? *compound.members[0].type : arr,
+                                         data, 0),
+                   format_array_summary(arr, data, 0));
+        CHECK_TEXT(compound_cell_value(arr, data, 0), full);
+        CHECK(compound_cell_detail(arr, data, 0).find("Array[2]") != std::string::npos);
+        DataBuffer records;
+        records.kind = ValueKind::String;
+        records.strings = {"a", "b", "c", "d"};
+        CHECK_TEXT(compound_cell_display(arr, records, 1), "[c, d]");
+        CHECK_TEXT(compound_cell_value(arr, records, 1), "[c, d]");
+        CHECK_TEXT(compound_cell_tsv(arr, records, 1), "[c, d]");
+    }
+    {
+        TypeInfo arr = make_array_type(make_float_type(4), {100});
+        DataBuffer records;
+        records.kind = ValueKind::Float32;
+        records.f32.resize(100);
+        for (size_t i = 0; i < 100; ++i) records.f32[i] = static_cast<float>(i);
+        const std::string summary = compound_cell_display(arr, records, 0);
+        const std::string full = compound_cell_value(arr, records, 0);
+        CHECK(summary.size() < 200);
+        CHECK(summary.find("elements") != std::string::npos);
+        CHECK(full.size() > summary.size() * 2);
+        CHECK(full.find("99") != std::string::npos);
+    }
+
+    // Dataset / Attribute planning, budgets, metadata-only and entry guards.
+    {
+        const AppSettings &cfg = default_settings();
+        TypeInfo arr = make_array_type(make_float_type(4), {3});
+        DatasetInfo scalar = make_dataset_info(arr, make_scalar_space());
+        const ArrayPlan scalar_plan = plan_array_dataset(scalar, default_array_view_state(cfg));
+        CHECK(scalar_plan.state == ReadState::Success && scalar_plan.read_allowed);
+        CHECK_U64(scalar_plan.total_records, 1);
+        CHECK_U64(scalar_plan.record_count, 1);
+        CHECK_U64(scalar_plan.values_per_element, 3);
+        CHECK_U64(scalar_plan.expected_values, 3);
+        CHECK_U64(scalar_plan.temporary_bytes, 12);
+        CHECK_U64(scalar_plan.final_bytes, 12);
+        CHECK_U64(scalar_plan.total_bytes, 24);
+        CHECK(scalar_plan.selection.empty());
+
+        AppSettings small = cfg;
+        small.resource.max_read_elements = 2;
+        CHECK(plan_array_dataset(scalar, default_array_view_state(cfg), small).state ==
+              ReadState::OverBudget);
+        small = cfg;
+        small.resource.max_read_bytes = 23;
+        CHECK(plan_array_dataset(scalar, default_array_view_state(cfg), small).state ==
+              ReadState::OverBudget);
+        small.resource.max_read_bytes = 24;
+        CHECK(plan_array_dataset(scalar, default_array_view_state(cfg), small).state ==
+              ReadState::Success);
+
+        TypeInfo arr2d = make_array_type(make_float_type(4), {2, 3});
+        DatasetInfo rank1 = make_dataset_info(arr2d, make_simple_space({2501}));
+        ArrayViewState state = default_array_view_state(cfg);
+        const ArrayPlan page = plan_array_dataset(rank1, state, cfg);
+        CHECK(page.state == ReadState::Success && page.read_allowed);
+        CHECK_U64(page.total_records, 2501);
+        CHECK_U64(page.record_start, 0);
+        CHECK_U64(page.record_count, 1000);
+        CHECK_U64(page.expected_values, 6000);
+        CHECK_U64(page.temporary_bytes, 6000 * 4);
+        CHECK_U64(page.final_bytes, 6000 * 4);
+        CHECK_U64(page.total_bytes, 6000 * 8);
+        CHECK(page.selection.start == std::vector<uint64_t>({0}));
+        CHECK(page.selection.count == std::vector<uint64_t>({1000}));
+        state.record_start = 2500;
+        const ArrayPlan last = plan_array_dataset(rank1, state, cfg);
+        CHECK(last.state == ReadState::Success && last.record_count == 1);
+        state.record_start = 2501;
+        CHECK(plan_array_dataset(rank1, state, cfg).state == ReadState::InvalidRange);
+        state.record_start = 0;
+        state.page_size = 0;
+        CHECK(plan_array_dataset(rank1, state, cfg).state == ReadState::InvalidRange);
+        state = default_array_view_state(cfg);
+        small = cfg;
+        small.resource.max_read_elements = 5999;
+        CHECK(plan_array_dataset(rank1, state, small).state == ReadState::OverBudget);
+
+        DatasetInfo rank2 = make_dataset_info(arr, make_simple_space({2, 3}));
+        const ArrayPlan meta = plan_array_dataset(rank2, state, cfg);
+        CHECK(meta.state == ReadState::Unsupported && meta.metadata_only);
+        CHECK(meta.note.find("Rank 2+") != std::string::npos);
+
+        TypeInfo unsupported = make_array_type(make_string_type(8, true), {2});
+        DatasetInfo bad_ds = make_dataset_info(unsupported, make_simple_space({2}));
+        const ArrayPlan bad_plan = plan_array_dataset(bad_ds, state, cfg);
+        CHECK(bad_plan.state == ReadState::Unsupported);
+        CHECK(bad_plan.note.find("可变长度字符串") != std::string::npos);
+
+        AttributeInfo attr;
+        attr.name = "arr_attr";
+        attr.type = arr;
+        attr.space = make_scalar_space();
+        const ArrayPlan attr_preview = plan_array_attribute(attr, false, cfg);
+        CHECK(attr_preview.state == ReadState::Success && attr_preview.read_allowed);
+        CHECK_U64(attr_preview.expected_values, 3);
+
+        attr.space = make_simple_space({20});
+        const ArrayPlan large_preview = plan_array_attribute(attr, false, cfg);
+        CHECK(large_preview.state == ReadState::NeedsExplicit && !large_preview.read_allowed);
+        CHECK(large_preview.note.find("自动预览预算") != std::string::npos);
+        const ArrayPlan large_explicit = plan_array_attribute(attr, true, cfg);
+        CHECK(large_explicit.state == ReadState::Success && large_explicit.read_allowed);
+        CHECK_U64(large_explicit.expected_values, 60);
+        CHECK_U64(large_explicit.total_bytes, 60 * 4 * 2);
+        AppSettings attr_small = cfg;
+        attr_small.resource.attr_explicit_elements = 59;
+        CHECK(plan_array_attribute(attr, true, attr_small).state == ReadState::OverBudget);
+        attr_small = cfg;
+        attr_small.resource.attr_explicit_bytes = large_explicit.total_bytes - 1;
+        CHECK(plan_array_attribute(attr, true, attr_small).state == ReadState::OverBudget);
+        attr.space = make_simple_space({2, 2});
+        const ArrayPlan attr_rank2 = plan_array_attribute(attr, true, cfg);
+        CHECK(attr_rank2.state == ReadState::Unsupported && attr_rank2.metadata_only);
+        attr.type = unsupported;
+        attr.space = make_scalar_space();
+        const ArrayPlan attr_bad = plan_array_attribute(attr, true, cfg);
+        CHECK(attr_bad.state == ReadState::Unsupported);
+        attr.type = arr;
+        attr.space.space_class = SpaceClass::Unknown;
+        CHECK(plan_array_attribute(attr, true, cfg).state == ReadState::Error);
+        attr.space = make_null_space();
+        CHECK(plan_array_attribute(attr, true, cfg).state == ReadState::Empty);
+        attr.space = make_simple_space({0});
+        CHECK(plan_array_attribute(attr, true, cfg).state == ReadState::Empty);
+
+        // Array never enters ordinary numeric table / range / curve / heatmap.
+        DatasetInfo array_rank1 = make_dataset_info(arr, make_simple_space({10}));
+        DatasetInfo array_rank2 = make_dataset_info(arr, make_simple_space({4, 5}));
+        DatasetInfo blocked_array = array_rank1;
+        blocked_array.content_read_blocked = true;
+        blocked_array.content_block_reason = "虚拟数据集";
+        CHECK(plan_array_dataset(blocked_array, default_array_view_state(cfg)).state ==
+              ReadState::Blocked);
+        CHECK(plan_array_dataset(blocked_array, default_array_view_state(cfg))
+                  .note.find("虚拟") != std::string::npos);
+        CHECK(!supports_range_view(array_rank1));
+        CHECK(!supports_plot_view(array_rank1));
+        CHECK(!supports_plot_view(array_rank2));
+        CHECK(!supports_heatmap_view(array_rank2));
+        CHECK(plan_dataset_content(array_rank1).pre_state == ReadState::Unsupported);
+        CHECK(plan_dataset_content(array_rank1).note.find("Array") != std::string::npos);
+        CHECK(plan_dataset_preview(array_rank1).pre_state == ReadState::Unsupported);
+        CHECK(plan_dataset_range(array_rank1, RangeViewState{}).pre_state ==
+              ReadState::Unsupported);
+        CHECK(plan_plot_data(array_rank1, default_plot_state(array_rank1)).state ==
+              ReadState::Unsupported);
+        CHECK(plan_plot_data(array_rank1, default_plot_state(array_rank1)).message.find("Array") !=
+              std::string::npos);
+        CHECK(plan_heatmap_data(array_rank2, RangeViewState{}).state == ReadState::Unsupported);
+        CHECK(plan_heatmap_data(array_rank2, RangeViewState{}).message.find("Array") !=
+              std::string::npos);
+        AttributeInfo array_attr;
+        array_attr.name = "a";
+        array_attr.type = arr;
+        array_attr.space = make_scalar_space();
+        CHECK(plan_attribute_content(array_attr, true).pre_state == ReadState::Unsupported);
+    }
+
+    // Type signature includes Array dimensions and base type metadata.
+    {
+        TypeInfo arr = make_array_type(make_float_type(4), {2, 3});
+        const std::string sig = type_signature(arr);
+        CHECK(type_signature(arr) == sig);
+        TypeInfo dims_changed = arr;
+        dims_changed.array_dims = {3, 2};
+        CHECK(type_signature(dims_changed) != sig);
+        TypeInfo base_changed = make_array_type(make_float_type(8), {2, 3});
+        CHECK(type_signature(base_changed) != sig);
+        base_changed.size = arr.size;
+        base_changed.size_known = true;
+        CHECK(type_signature(base_changed) != sig);
+        TypeInfo trunc = arr;
+        trunc.truncated = true;
+        CHECK(type_signature(trunc) != sig);
+    }
+
+    // Preview construction (summary / truncation / full value policy).
+    {
+        TypeInfo arr = make_array_type(make_float_type(4), {3});
+        DataRead read;
+        read.state = ReadState::Success;
+        read.scalar_space = true;
+        read.total_elements = 1;
+        read.selection_is_full = true;
+        read.data.kind = ValueKind::Float32;
+        read.data.f32 = {1.5f, -2.25f, 3.75f};
+        const ObjectPreview p =
+            make_array_preview(arr, make_scalar_space(), read);
+        CHECK(p.kind == PreviewKind::NumericArray);
+        CHECK_TEXT(p.text, "[1.5, -2.25, 3.75]");
+        CHECK(p.has_full_value && !p.truncated);
+        CHECK_TEXT(p.full_value, "[1.5, -2.25, 3.75]");
+
+        TypeInfo arr2d = make_array_type(make_float_type(4), {2, 3});
+        DataRead r2;
+        r2.state = ReadState::Success;
+        r2.scalar_space = true;
+        r2.total_elements = 1;
+        r2.selection_is_full = true;
+        r2.data.kind = ValueKind::Float32;
+        r2.data.f32 = {1, 2, 3, 4, 5, 6};
+        const ObjectPreview p2 = make_array_preview(arr2d, make_scalar_space(), r2);
+        CHECK_TEXT(p2.text, "Array[2 × 3]");
+        CHECK(p2.truncated && !p2.has_full_value);
+        CHECK(p2.has_value_for_copy);
+
+        DataRead rank1;
+        rank1.state = ReadState::Success;
+        rank1.scalar_space = false;
+        rank1.total_elements = 4;
+        rank1.selection_is_full = false;
+        rank1.data.kind = ValueKind::Float32;
+        rank1.data.f32.resize(6);
+        for (size_t i = 0; i < 6; ++i) rank1.data.f32[i] = static_cast<float>(i);
+        const ObjectPreview pr =
+            make_array_preview(arr2d, make_simple_space({4}), rank1);
+        CHECK(pr.kind == PreviewKind::NumericArray);
+        CHECK(pr.truncated && !pr.has_full_value);
+        CHECK(pr.detail.find("仅显示前 1 条记录") != std::string::npos);
+    }
+}
+
+const core::AttributeInfo *find_array_attr(const core::AttributeList &list,
+                                           const std::string &name) {
+    for (const auto &attr : list.attributes) {
+        if (attr.name == name) return &attr;
+    }
+    return nullptr;
+}
+
+void test_arrays_file() {
+    using namespace h5b::core;
+    using namespace h5b::doc;
+    using namespace h5b::viewer;
+    File file = open_sample("arrays.h5");
+    ReadLimits wide;
+    wide.max_elements = 0;
+    wide.max_bytes = 0;
+    wide.max_vlen_alloc_bytes = 0;
+
+    auto describe_ds = [&](const std::string &path) -> DatasetInfo {
+        auto desc = file.describe(path);
+        CHECK_MSG(desc.ok(), path + ": " + desc.error());
+        if (!desc.ok() || !desc.value().dataset) return {};
+        return *desc.value().dataset;
+    };
+
+    {
+        const auto info = describe_ds("/scalar_f32_3");
+        CHECK(info.type.type_class == TypeClass::Array);
+        CHECK(info.type.super && info.type.super->type_class == TypeClass::Float &&
+              info.type.super->size == 4);
+        CHECK(info.type.array_dims == std::vector<uint64_t>({3}));
+        CHECK_U64(info.type.size, 12);
+        uint64_t vpe = 0;
+        CHECK(array_values_per_element(info.type, vpe) && vpe == 3);
+        CHECK(analyze_array_type(info.type).readable);
+        const DataRead r = read_dataset(file, "/scalar_f32_3", {}, wide);
+        CHECK(r.state == ReadState::Success && r.scalar_space);
+        CHECK(r.data.kind == ValueKind::Float32);
+        CHECK_U64(r.data.f32.size(), 3);
+        CHECK_U64(r.total_elements, 1);
+        CHECK_DOUBLE(r.data.f32[0], 1.5);
+        CHECK_DOUBLE(r.data.f32[1], -2.25);
+        CHECK_DOUBLE(r.data.f32[2], 3.75);
+        CHECK_TEXT(format_array_summary(info.type, r.data, 0), "[1.5, -2.25, 3.75]");
+        const ObjectPreview preview = make_array_preview(info.type, info.space, r);
+        CHECK(preview.kind == PreviewKind::NumericArray && preview.has_full_value);
+    }
+    {
+        const auto info = describe_ds("/scalar_i32_2x3");
+        const DataRead r = read_dataset(file, "/scalar_i32_2x3", {}, wide);
+        CHECK(r.state == ReadState::Success && r.data.kind == ValueKind::Int64);
+        CHECK(r.data.i64 == std::vector<int64_t>({1, 2, 3, 4, 5, 6}));
+        CHECK_TEXT(format_array_summary(info.type, r.data, 0), "Array[2 × 3]");
+        CHECK_TEXT(format_array_full(info.type, r.data, 0), "[[1, 2, 3], [4, 5, 6]]");
+        const std::string detail = format_array_detail(info.type, r.data, 0);
+        CHECK(detail.find("Array[2 × 3]") != std::string::npos);
+        CHECK(detail.find("[1, 2, 3]") != std::string::npos);
+        CHECK(detail.find("[4, 5, 6]") != std::string::npos);
+    }
+    {
+        const auto info = describe_ds("/scalar_f64_be_3");
+        CHECK(info.type.super && info.type.super->order == ByteOrder::Big);
+        const DataRead r = read_dataset(file, "/scalar_f64_be_3", {}, wide);
+        CHECK(r.state == ReadState::Success && r.data.kind == ValueKind::Float64);
+        CHECK_U64(r.data.f64.size(), 3);
+        CHECK_DOUBLE(r.data.f64[0], 0.1);
+        CHECK_DOUBLE(r.data.f64[1], -2.5);
+        CHECK_DOUBLE(r.data.f64[2], 1e300);
+    }
+    {
+        const auto info = describe_ds("/rank1_f32_2x3");
+        CHECK(info.space.rank == 1 && info.space.dims == std::vector<uint64_t>({4}));
+        CHECK_U64(info.space.element_count, 4);
+        CHECK(info.type.array_dims == std::vector<uint64_t>({2, 3}));
+        DataSelection sel;
+        sel.start = {0};
+        sel.count = {4};
+        const DataRead r = read_dataset(file, "/rank1_f32_2x3", sel, wide);
+        CHECK(r.state == ReadState::Success && !r.scalar_space);
+        CHECK(r.selection_is_full);
+        CHECK_U64(r.data.f32.size(), 24);
+        CHECK(r.data.selection_dims == std::vector<uint64_t>({4}));
+        for (size_t i = 0; i < 24; ++i) CHECK_DOUBLE(r.data.f32[i], static_cast<float>(i));
+        CHECK_DOUBLE(r.data.f32[0], 0.0);
+        CHECK_DOUBLE(r.data.f32[1], 1.0);
+        CHECK_DOUBLE(r.data.f32[2], 2.0);
+        CHECK_DOUBLE(r.data.f32[3], 3.0);
+        CHECK_DOUBLE(r.data.f32[4], 4.0);
+        CHECK_DOUBLE(r.data.f32[5], 5.0);
+        CHECK_TEXT(format_array_full(info.type, r.data, 6), "[[6, 7, 8], [9, 10, 11]]");
+        DataSelection paged;
+        paged.start = {2};
+        paged.count = {1};
+        const DataRead page = read_dataset(file, "/rank1_f32_2x3", paged,
+                                           ReadLimits{6, 0, 0, true, false});
+        CHECK(page.state == ReadState::Success);
+        CHECK_U64(page.data.f32.size(), 6);
+        CHECK_DOUBLE(page.data.f32[0], 12.0);
+        CHECK_DOUBLE(page.data.f32[5], 17.0);
+    }
+    {
+        const auto info = describe_ds("/rank1_f64_be_3");
+        const DataRead r = read_dataset(file, "/rank1_f64_be_3",
+                                        full_selection(info.space), wide);
+        CHECK(r.state == ReadState::Success && r.data.kind == ValueKind::Float64);
+        CHECK_U64(r.data.f64.size(), 6);
+        CHECK_DOUBLE(r.data.f64[0], 1.25);
+        CHECK_DOUBLE(r.data.f64[3], 0.1);
+        CHECK_DOUBLE(r.data.f64[4], 1e300);
+        CHECK(r.data.f64[5] == 0.0 && std::signbit(r.data.f64[5]));
+    }
+    {
+        const auto info = describe_ds("/rank1_u64_3");
+        const DataRead r = read_dataset(file, "/rank1_u64_3",
+                                        full_selection(info.space), wide);
+        CHECK(r.state == ReadState::Success && r.data.kind == ValueKind::UInt64);
+        const std::vector<uint64_t> expected = {
+            0ULL, 9007199254740993ULL, 9223372036854775808ULL,
+            UINT64_MAX, UINT64_MAX - 2, 1234567890123456789ULL};
+        CHECK(r.data.u64 == expected);
+    }
+    {
+        const auto info = describe_ds("/rank1_i32_be_2");
+        CHECK(info.type.super && info.type.super->order == ByteOrder::Big);
+        const DataRead r = read_dataset(file, "/rank1_i32_be_2",
+                                        full_selection(info.space), wide);
+        CHECK(r.state == ReadState::Success && r.data.kind == ValueKind::Int64);
+        const std::vector<int64_t> expected = {-123, 2147483647LL, -2147483648LL, 0, 7, -7};
+        CHECK(r.data.i64 == expected);
+    }
+    {
+        const auto info = describe_ds("/rank1_i16_3_paged");
+        DataSelection sel;
+        sel.start = {0};
+        sel.count = {1000};
+        ReadLimits limits{8192, 0, 0, true, false};
+        const DataRead r = read_dataset(file, "/rank1_i16_3_paged", sel, limits);
+        CHECK(r.state == ReadState::Success && r.data.kind == ValueKind::Int64);
+        CHECK_U64(r.data.i64.size(), 3000);
+        CHECK_I64(r.data.i64[0], 1);
+        CHECK_I64(r.data.i64[1], 2);
+        CHECK_I64(r.data.i64[2], 3);
+        CHECK_I64(r.data.i64[2997], 9991);
+        CHECK_I64(r.data.i64[2998], 9992);
+        CHECK_I64(r.data.i64[2999], 9993);
+        DataSelection last_sel;
+        last_sel.start = {2500};
+        last_sel.count = {1};
+        const DataRead last = read_dataset(file, "/rank1_i16_3_paged", last_sel, limits);
+        CHECK(last.state == ReadState::Success && last.data.i64.size() == 3);
+        CHECK_I64(last.data.i64[0], 25001);
+        CHECK_I64(last.data.i64[2], 25003);
+        ReadLimits exact{3000, 30000, 0, true, false};
+        const DataRead ok = read_dataset(file, "/rank1_i16_3_paged", sel, exact);
+        CHECK(ok.state == ReadState::Success);
+        CHECK(read_dataset(file, "/rank1_i16_3_paged", sel,
+                           ReadLimits{2999, 0, 0, true, false}).state == ReadState::OverBudget);
+        CHECK(read_dataset(file, "/rank1_i16_3_paged", sel,
+                           ReadLimits{3000, 29999, 0, true, false}).state == ReadState::OverBudget);
+        CHECK(read_dataset(file, "/rank1_i16_3_paged", sel,
+                           ReadLimits{999, 0, 0, true, false}).state == ReadState::OverBudget);
+        DataSelection bad = sel;
+        bad.start = {2501};
+        const DataRead err = read_dataset(file, "/rank1_i16_3_paged", bad, limits);
+        CHECK(err.state == ReadState::Error && err.data.size() == 0 && !err.message.empty());
+        const DataRead retried = read_dataset(file, "/rank1_i16_3_paged", sel, limits);
+        CHECK(retried.state == ReadState::Success && retried.data.i64.size() == 3000);
+        (void)info;
+    }
+    {
+        const auto info = describe_ds("/rank1_i32_3x5x13");
+        CHECK(info.type.array_dims == std::vector<uint64_t>({3, 5, 13}));
+        const DataRead r = read_dataset(file, "/rank1_i32_3x5x13",
+                                        full_selection(info.space), wide);
+        CHECK(r.state == ReadState::Success && r.data.kind == ValueKind::Int64);
+        CHECK_U64(r.data.i64.size(), 390);
+        CHECK_I64(r.data.i64[94], 94);
+        CHECK_I64(r.data.i64[195], 1000);
+        CHECK_I64(r.data.i64[195 + 194], 1194);
+        CHECK_TEXT(array_shape_label(info.type), "Array[3 × 5 × 13]");
+        const std::string detail = format_array_detail(info.type, r.data, 0);
+        CHECK(detail.find("Array[3 × 5 × 13]") != std::string::npos);
+        CHECK(detail.find("首个切片") != std::string::npos);
+        CHECK(detail.size() < 3000);
+        const std::string full = format_array_full(info.type, r.data, 0);
+        CHECK(full.find("194") != std::string::npos);
+    }
+    {
+        const auto info = describe_ds("/rank1_enum_i32_4");
+        CHECK(info.type.super && info.type.super->type_class == TypeClass::Enum);
+        const DataRead r = read_dataset(file, "/rank1_enum_i32_4",
+                                        full_selection(info.space), wide);
+        CHECK(r.state == ReadState::Success && r.data.kind == ValueKind::Int64);
+        CHECK(r.data.i64 == std::vector<int64_t>({0, 1, 2, -7, 1, 7, 0, -1, 2, 2, 2, 2}));
+        const std::string summary0 = format_array_summary(info.type, r.data, 0);
+        CHECK(summary0.find("Normal (0)") != std::string::npos);
+        CHECK(summary0.find("Critical (2)") != std::string::npos);
+        CHECK(summary0.find("Neg (-7)") != std::string::npos);
+        const std::string summary1 = format_array_summary(info.type, r.data, 4);
+        CHECK(summary1.find("未定义 (7)") != std::string::npos);
+        CHECK(summary1.find("未定义 (-1)") != std::string::npos);
+    }
+    {
+        const auto info = describe_ds("/rank1_enum_u64_be_3");
+        CHECK(info.type.super && info.type.super->type_class == TypeClass::Enum &&
+              info.type.super->super && info.type.super->super->order == ByteOrder::Big);
+        const DataRead r = read_dataset(file, "/rank1_enum_u64_be_3",
+                                        full_selection(info.space), wide);
+        CHECK(r.state == ReadState::Success && r.data.kind == ValueKind::UInt64);
+        const std::vector<uint64_t> expected = {
+            0ULL, 9007199254740993ULL, UINT64_MAX,
+            UINT64_MAX - 2, 9223372036854775808ULL, 7};
+        CHECK(r.data.u64 == expected);
+        const std::string s0 = format_array_summary(info.type, r.data, 0);
+        CHECK(s0.find("Max (18446744073709551615)") != std::string::npos);
+        CHECK(s0.find("Above53 (9007199254740993)") != std::string::npos);
+        const std::string s1 = format_array_summary(info.type, r.data, 3);
+        CHECK(s1.find("未定义 (7)") != std::string::npos);
+    }
+    {
+        const auto info = describe_ds("/rank1_fixed_ascii_3");
+        CHECK(info.type.super && info.type.super->type_class == TypeClass::String &&
+              info.type.super->str_pad == StringPad::NullPad &&
+              info.type.super->cset == StringCset::Ascii &&
+              info.type.super->size == 12);
+        const DataRead r = read_dataset(file, "/rank1_fixed_ascii_3",
+                                        full_selection(info.space), wide);
+        CHECK(r.state == ReadState::Success && r.data.kind == ValueKind::String);
+        CHECK_U64(r.data.strings.size(), 6);
+        CHECK_U64(r.data.strings[0].size(), 12);
+        CHECK_TEXT(decode_string(r.data.strings[0], *info.type.super).logical, "alpha");
+        const std::string rec1_0 = decode_string(r.data.strings[3], *info.type.super).logical;
+        const std::string rec1_1 = decode_string(r.data.strings[4], *info.type.super).logical;
+        const std::string rec1_2 = decode_string(r.data.strings[5], *info.type.super).logical;
+        CHECK_TEXT(rec1_0, "");
+        CHECK_TEXT(rec1_1, "a\tb\n");
+        CHECK_TEXT(rec1_2, "q\"\\");
+        const std::string summary = format_array_summary(info.type, r.data, 3);
+        CHECK(summary.find('\t') == std::string::npos);
+        CHECK(summary.find('\n') == std::string::npos);
+        const std::string full = format_array_full(info.type, r.data, 3);
+        CHECK(full.find('\t') != std::string::npos);
+        const std::string tsv = array_cell_tsv(info.type, r.data, 3);
+        CHECK(tsv.find('\t') == std::string::npos);
+        CHECK(tsv.find('\n') == std::string::npos);
+        CHECK(tsv.find("\\t") != std::string::npos);
+        CHECK(tsv.find("\\n") != std::string::npos);
+        const uint64_t per_value = static_cast<uint64_t>(12 + sizeof(std::string));
+        ReadLimits str_limits;
+        str_limits.max_elements = 100;
+        str_limits.max_bytes = 6 * 12 + 6 * per_value;
+        const DataRead ok = read_dataset(file, "/rank1_fixed_ascii_3",
+                                         full_selection(info.space), str_limits);
+        CHECK(ok.state == ReadState::Success);
+        str_limits.max_bytes -= 1;
+        CHECK(read_dataset(file, "/rank1_fixed_ascii_3", full_selection(info.space), str_limits)
+                  .state == ReadState::OverBudget);
+    }
+    {
+        const auto info = describe_ds("/rank1_fixed_utf8_2x2");
+        CHECK(info.type.super && info.type.super->cset == StringCset::Utf8 &&
+              info.type.super->size == 16);
+        const DataRead r = read_dataset(file, "/rank1_fixed_utf8_2x2",
+                                        full_selection(info.space), wide);
+        CHECK(r.state == ReadState::Success && r.data.kind == ValueKind::String);
+        CHECK_U64(r.data.strings.size(), 8);
+        CHECK_TEXT(decode_string(r.data.strings[0], *info.type.super).logical, "中文");
+        CHECK_TEXT(decode_string(r.data.strings[2], *info.type.super).logical, "line\n");
+        CHECK_TEXT(decode_string(r.data.strings[6], *info.type.super).logical, "世界");
+    }
+    {
+        const auto info = describe_ds("/rank1_fixed_nullterm_2");
+        CHECK(info.type.super && info.type.super->str_pad == StringPad::NullTerm &&
+              info.type.super->cset == StringCset::Ascii &&
+              info.type.super->size == 8);
+        const DataRead r = read_dataset(file, "/rank1_fixed_nullterm_2",
+                                        full_selection(info.space), wide);
+        CHECK(r.state == ReadState::Success && r.data.kind == ValueKind::String);
+        CHECK_U64(r.data.strings.size(), 2);
+        CHECK_TEXT(decode_string(r.data.strings[0], *info.type.super).logical, "hello");
+        CHECK_TEXT(decode_string(r.data.strings[1], *info.type.super).logical, "abc");
+    }
+    {
+        const auto info = describe_ds("/rank1_fixed_spacepad_3");
+        CHECK(info.type.super && info.type.super->str_pad == StringPad::SpacePad);
+        const DataRead r = read_dataset(file, "/rank1_fixed_spacepad_3",
+                                        full_selection(info.space), wide);
+        CHECK(r.state == ReadState::Success);
+        const DecodedString d0 = decode_string(r.data.strings[0], *info.type.super);
+        CHECK_TEXT(d0.logical, "pad");
+        CHECK(d0.padded_trimmed);
+        CHECK_TEXT(decode_string(r.data.strings[1], *info.type.super).logical, "x y");
+        CHECK_TEXT(decode_string(r.data.strings[2], *info.type.super).logical, "");
+    }
+    {
+        const auto info = describe_ds("/rank2_metadata_i32");
+        CHECK(info.space.rank == 2 && info.type.type_class == TypeClass::Array);
+        const ArrayPlan plan = plan_array_dataset(info, default_array_view_state());
+        CHECK(plan.state == ReadState::Unsupported && plan.metadata_only);
+        CHECK(plan.note.find("Rank 2+") != std::string::npos);
+        const DataRead r = read_dataset(file, "/rank2_metadata_i32",
+                                        full_selection(info.space), wide);
+        CHECK(r.state == ReadState::Unsupported);
+        CHECK(r.message.find("Rank 2+") != std::string::npos);
+        CHECK(r.data.size() == 0);
+    }
+
+    {
+        const std::vector<std::pair<std::string, std::string>> cases = {
+            {"/unsupported_nested_array", "嵌套 Array"},
+            {"/unsupported_array_compound", "Compound"},
+            {"/unsupported_array_ref", "Reference"},
+            {"/unsupported_array_opaque", "Opaque"},
+            {"/unsupported_array_bitfield", "Bitfield"},
+            {"/unsupported_array_odd_int", "非标准整数"},
+            {"/unsupported_array_odd_enum", "非标准基础类型"},
+            {"/unsupported_array_vstr", "可变长度字符串"},
+            {"/unsupported_array_vlen", "Vlen"},
+            {"/unsupported_array_complex", "Complex"}};
+        for (const auto &item : cases) {
+            const auto info = describe_ds(item.first);
+            CHECK_MSG(info.type.type_class == TypeClass::Array, item.first);
+            CHECK_MSG(info.type.super != nullptr, item.first);
+            const ArraySupport support = analyze_array_type(info.type);
+            CHECK_MSG(!support.readable, item.first);
+            CHECK_MSG(support.reason.find(item.second) != std::string::npos,
+                      item.first + ": " + support.reason);
+            const DataRead r = read_dataset(file, item.first, {}, wide);
+            CHECK_MSG(r.state == ReadState::Unsupported, item.first);
+            CHECK_MSG(r.message.find(item.second) != std::string::npos,
+                      item.first + ": " + r.message);
+            CHECK_MSG(r.data.size() == 0, item.first);
+            const ArrayPlan plan = plan_array_dataset(info, default_array_view_state());
+            CHECK_MSG(plan.state == ReadState::Unsupported, item.first);
+            CHECK_MSG(plan.note.find(item.second) != std::string::npos,
+                      item.first + ": " + plan.note);
+        }
+        const auto nested = describe_ds("/unsupported_nested_array");
+        CHECK(nested.type.super && nested.type.super->type_class == TypeClass::Array &&
+              nested.type.super->array_dims == std::vector<uint64_t>({2}));
+        const auto comp = describe_ds("/unsupported_array_compound");
+        CHECK(comp.type.super && comp.type.super->type_class == TypeClass::Compound &&
+              comp.type.super->members.size() == 2);
+    }
+
+    {
+        auto attrs = file.list_attributes("/");
+        CHECK(attrs.ok());
+        if (attrs.ok()) {
+            const auto *scalar = find_array_attr(attrs.value(), "root_scalar_arr_f32_3");
+            const auto *rank1 = find_array_attr(attrs.value(), "root_rank1_arr_i32_2");
+            const auto *rank2 = find_array_attr(attrs.value(), "root_rank2_arr_i32_2");
+            const auto *common = find_array_attr(attrs.value(), "common_scalar_arr");
+            CHECK(scalar && rank1 && rank2 && common);
+            if (scalar) {
+                const auto plan = plan_array_attribute(*scalar, false);
+                CHECK(plan.state == ReadState::Success);
+                auto r = file.read_attribute("/", scalar->name, plan.limits);
+                CHECK(r.ok() && r.value().state == ReadState::Success);
+                if (r.ok()) {
+                    CHECK(r.value().data.kind == ValueKind::Float32);
+                    CHECK_U64(r.value().data.f32.size(), 3);
+                    CHECK_DOUBLE(r.value().data.f32[1], -2.25);
+                }
+            }
+            if (rank1) {
+                auto r = file.read_attribute("/", rank1->name, wide);
+                CHECK(r.ok() && r.value().state == ReadState::Success);
+                if (r.ok()) CHECK(r.value().data.i64 == std::vector<int64_t>({1, 2, 3, 4}));
+            }
+            if (rank2) {
+                const auto plan = plan_array_attribute(*rank2, true);
+                CHECK(plan.state == ReadState::Unsupported && plan.metadata_only);
+                auto r = file.read_attribute("/", rank2->name, wide);
+                CHECK(r.ok() && r.value().state == ReadState::Unsupported);
+                if (r.ok()) CHECK(r.value().data.size() == 0);
+            }
+            if (common) {
+                auto r = file.read_attribute("/", common->name, wide);
+                CHECK(r.ok() && r.value().state == ReadState::Success);
+                if (r.ok()) CHECK(r.value().data.i64 == std::vector<int64_t>({-1, 42}));
+            }
+        }
+    }
+    {
+        auto attrs = file.list_attributes("/attrs_group");
+        CHECK(attrs.ok());
+        if (attrs.ok()) {
+            const auto *scalar = find_array_attr(attrs.value(), "grp_scalar_arr_f32_3");
+            const auto *rank1 = find_array_attr(attrs.value(), "grp_rank1_arr_i32_3");
+            const auto *rank2 = find_array_attr(attrs.value(), "grp_rank2_arr_i32_3");
+            const auto *large = find_array_attr(attrs.value(), "grp_large_arr_needs_explicit");
+            const auto *over = find_array_attr(attrs.value(), "grp_over_budget_arr");
+            const auto *unsupported =
+                find_array_attr(attrs.value(), "grp_unsupported_arr_opaque");
+            const auto *enum_attr = find_array_attr(attrs.value(), "grp_scalar_arr_enum_i32_4");
+            const auto *str_attr = find_array_attr(attrs.value(), "grp_rank1_arr_string_2x2");
+            const auto *common = find_array_attr(attrs.value(), "common_scalar_arr");
+            CHECK(scalar && rank1 && rank2 && large && over && unsupported && enum_attr &&
+                  str_attr && common);
+            if (scalar) {
+                auto r = file.read_attribute("/attrs_group", scalar->name, wide);
+                CHECK(r.ok() && r.value().state == ReadState::Success);
+                if (r.ok()) CHECK(r.value().data.f32.size() == 3);
+            }
+            if (rank1) {
+                auto r = file.read_attribute("/attrs_group", rank1->name, wide);
+                CHECK(r.ok() && r.value().state == ReadState::Success);
+                if (r.ok()) {
+                    CHECK(r.value().data.i64 ==
+                          std::vector<int64_t>({-3, -1, 1, 3, 5, 7}));
+                }
+            }
+            if (rank2) {
+                CHECK(plan_array_attribute(*rank2, true).state == ReadState::Unsupported);
+                auto r = file.read_attribute("/attrs_group", rank2->name, wide);
+                CHECK(r.ok() && r.value().state == ReadState::Unsupported);
+            }
+            if (large) {
+                const auto preview = plan_array_attribute(*large, false);
+                CHECK(preview.state == ReadState::NeedsExplicit && !preview.read_allowed);
+                auto r_preview = file.read_attribute("/attrs_group", large->name, preview.limits);
+                CHECK(r_preview.ok() && r_preview.value().state == ReadState::OverBudget);
+                const auto explicit_plan = plan_array_attribute(*large, true);
+                CHECK(explicit_plan.state == ReadState::Success && explicit_plan.read_allowed);
+                CHECK_U64(explicit_plan.expected_values, 60);
+                CHECK_U64(explicit_plan.total_bytes, 60 * (2 + 8));
+                auto r = file.read_attribute("/attrs_group", large->name, explicit_plan.limits);
+                CHECK(r.ok() && r.value().state == ReadState::Success);
+                if (r.ok()) {
+                    CHECK_U64(r.value().data.i64.size(), 60);
+                    CHECK_I64(r.value().data.i64[0], 0);
+                    CHECK_I64(r.value().data.i64[59], 59);
+                }
+            }
+            if (over) {
+                CHECK(plan_array_attribute(*over, false).state == ReadState::NeedsExplicit);
+                const auto explicit_plan = plan_array_attribute(*over, true);
+                CHECK(explicit_plan.state == ReadState::OverBudget && !explicit_plan.read_allowed);
+                auto r = file.read_attribute("/attrs_group", over->name, explicit_plan.limits);
+                CHECK(r.ok() && r.value().state == ReadState::OverBudget);
+                if (r.ok()) CHECK(r.value().data.size() == 0);
+            }
+            if (unsupported) {
+                const auto plan = plan_array_attribute(*unsupported, true);
+                CHECK(plan.state == ReadState::Unsupported);
+                CHECK(plan.note.find("Opaque") != std::string::npos);
+                auto r = file.read_attribute("/attrs_group", unsupported->name, wide);
+                CHECK(r.ok() && r.value().state == ReadState::Unsupported);
+                if (r.ok()) CHECK(r.value().data.size() == 0);
+            }
+            if (enum_attr) {
+                auto r = file.read_attribute("/attrs_group", enum_attr->name, wide);
+                CHECK(r.ok() && r.value().state == ReadState::Success);
+                if (r.ok()) {
+                    CHECK(r.value().data.kind == ValueKind::Int64);
+                    const std::string summary =
+                        format_array_summary(enum_attr->type, r.value().data, 0);
+                    CHECK(summary.find("Critical (2)") != std::string::npos);
+                    CHECK(summary.find("Neg (-7)") != std::string::npos);
+                }
+            }
+            if (str_attr) {
+                auto r = file.read_attribute("/attrs_group", str_attr->name, wide);
+                CHECK(r.ok() && r.value().state == ReadState::Success);
+                if (r.ok()) {
+                    CHECK(r.value().data.kind == ValueKind::String);
+                    CHECK_U64(r.value().data.strings.size(), 8);
+                    CHECK_TEXT(decode_string(r.value().data.strings[0],
+                                             *str_attr->type.super).logical,
+                               "中文");
+                }
+            }
+            if (common) {
+                auto r = file.read_attribute("/attrs_group", common->name, wide);
+                CHECK(r.ok() && r.value().state == ReadState::Success);
+                if (r.ok()) CHECK(r.value().data.i64 == std::vector<int64_t>({7, 8}));
+            }
+        }
+    }
+    {
+        auto attrs = file.list_attributes("/scalar_f32_3");
+        CHECK(attrs.ok());
+        if (attrs.ok()) {
+            const auto *scalar = find_array_attr(attrs.value(), "ds_scalar_arr_i32_2");
+            const auto *rank1 = find_array_attr(attrs.value(), "ds_rank1_arr_i32_2");
+            const auto *rank2 = find_array_attr(attrs.value(), "ds_rank2_arr_i32_2");
+            CHECK(scalar && rank1 && rank2);
+            if (scalar) {
+                auto r = file.read_attribute("/scalar_f32_3", scalar->name, wide);
+                CHECK(r.ok() && r.value().state == ReadState::Success);
+                if (r.ok()) CHECK(r.value().data.i64 == std::vector<int64_t>({-5, 6}));
+            }
+            if (rank1) {
+                auto r = file.read_attribute("/scalar_f32_3", rank1->name, wide);
+                CHECK(r.ok() && r.value().state == ReadState::Success);
+                if (r.ok()) CHECK(r.value().data.i64 == std::vector<int64_t>({1, 2, 3, 4}));
+            }
+            if (rank2) {
+                auto r = file.read_attribute("/scalar_f32_3", rank2->name, wide);
+                CHECK(r.ok() && r.value().state == ReadState::Unsupported);
+            }
+        }
+    }
+    {
+        auto desc = file.describe("/named_array_i32_2x3");
+        CHECK(desc.ok() && desc.value().kind == ObjectKind::NamedDatatype &&
+              desc.value().named_type &&
+              desc.value().named_type->type_class == TypeClass::Array);
+        auto attrs = file.list_attributes("/named_array_i32_2x3");
+        CHECK(attrs.ok());
+        if (attrs.ok()) {
+            CHECK(attrs.value().owner_kind == ObjectKind::NamedDatatype);
+            const auto *scalar = find_array_attr(attrs.value(), "nt_scalar_arr_i16_2");
+            const auto *rank1 = find_array_attr(attrs.value(), "nt_rank1_arr_i16_2");
+            const auto *rank2 = find_array_attr(attrs.value(), "nt_rank2_arr_i16_2");
+            CHECK(scalar && rank1 && rank2);
+            if (scalar) {
+                auto r = file.read_attribute("/named_array_i32_2x3", scalar->name, wide);
+                CHECK(r.ok() && r.value().state == ReadState::Success);
+                if (r.ok()) CHECK(r.value().data.i64 == std::vector<int64_t>({-8, 9}));
+            }
+            if (rank1) {
+                auto r = file.read_attribute("/named_array_i32_2x3", rank1->name, wide);
+                CHECK(r.ok() && r.value().state == ReadState::Success);
+                if (r.ok()) CHECK(r.value().data.i64 == std::vector<int64_t>({0, 1, 2, 3}));
+            }
+            if (rank2) {
+                auto r = file.read_attribute("/named_array_i32_2x3", rank2->name, wide);
+                CHECK(r.ok() && r.value().state == ReadState::Unsupported);
+            }
+        }
+    }
+
+    {
+        auto count_open_objects = []() -> ssize_t {
+            return H5Fget_obj_count(static_cast<hid_t>(H5F_OBJ_ALL), H5F_OBJ_ALL);
+        };
+        const ssize_t baseline = count_open_objects();
+        const std::string good_path = "/tmp/h5b_array_good.h5";
+        const std::string bad_path = "/tmp/h5b_array_bad.h5";
+        haddr_t chunk_addr = 0;
+        {
+            hid_t f = H5Fcreate(good_path.c_str(), H5F_ACC_TRUNC, H5P_DEFAULT, H5P_DEFAULT);
+            CHECK(f >= 0);
+            if (f >= 0) {
+                const hsize_t dims[1] = {3};
+                hid_t arr = H5Tarray_create2(H5T_STD_I32LE, 1, dims);
+                CHECK(arr >= 0);
+                const hsize_t space_dims[1] = {200};
+                hid_t s = H5Screate_simple(1, space_dims, nullptr);
+                hid_t p = H5Pcreate(H5P_DATASET_CREATE);
+                const hsize_t chunk[1] = {50};
+                H5Pset_chunk(p, 1, chunk);
+                H5Pset_deflate(p, 4);
+                hid_t d = H5Dcreate2(f, "chunked_array", arr, s, H5P_DEFAULT, p, H5P_DEFAULT);
+                std::vector<int32_t> values(200 * 3);
+                for (size_t i = 0; i < values.size(); ++i)
+                    values[i] = static_cast<int32_t>(i);
+                CHECK(H5Dwrite(d, arr, H5S_ALL, H5S_ALL, H5P_DEFAULT, values.data()) >= 0);
+                const hsize_t coord[1] = {0};
+                unsigned mask = 0;
+                hsize_t chunk_size = 0;
+                CHECK(H5Dget_chunk_info_by_coord(d, coord, &mask, &chunk_addr, &chunk_size) >= 0);
+                H5Dclose(d);
+                H5Pclose(p);
+                H5Sclose(s);
+                H5Tclose(arr);
+                H5Fclose(f);
+            }
+        }
+        std::string bytes = read_whole_file(good_path);
+        if (!bytes.empty() && chunk_addr + 8 < bytes.size()) {
+            for (size_t i = 0; i < 8; ++i)
+                bytes[static_cast<size_t>(chunk_addr) + i] = static_cast<char>(0xFF);
+            std::ofstream out(bad_path, std::ios::binary);
+            out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        }
+        {
+            auto bad = File::open_readonly(bad_path);
+            CHECK(bad.ok());
+            if (bad.ok()) {
+                DataSelection sel;
+                sel.start = {0};
+                sel.count = {50};
+                auto result = bad.value().read_dataset("/chunked_array", sel, wide);
+                CHECK(result.ok());
+                if (result.ok()) {
+                    CHECK(result.value().state == ReadState::Error);
+                    CHECK(result.value().data.size() == 0);
+                    CHECK(!result.value().message.empty());
+                }
+            }
+        }
+        {
+            auto good = File::open_readonly(good_path);
+            CHECK(good.ok());
+            if (good.ok()) {
+                DataSelection sel;
+                sel.start = {0};
+                sel.count = {50};
+                auto result = good.value().read_dataset("/chunked_array", sel, wide);
+                CHECK(result.ok());
+                if (result.ok()) {
+                    CHECK(result.value().state == ReadState::Success);
+                    CHECK(result.value().data.i64.size() == 150);
+                    CHECK(result.value().data.i64[149] == 149);
+                }
+            }
+        }
+        std::error_code ec;
+        std::filesystem::remove(good_path, ec);
+        std::filesystem::remove(bad_path, ec);
+        CHECK_U64(static_cast<uint64_t>(count_open_objects()),
+                  static_cast<uint64_t>(baseline));
+    }
+}
+
+void test_comprehensive_file() {
+    using namespace h5b::core;
+    using namespace h5b::doc;
+    using namespace h5b::viewer;
+    File file = open_sample("comprehensive.h5");
+    ReadLimits wide;
+    wide.max_elements = 0;
+    wide.max_bytes = 0;
+    wide.max_vlen_alloc_bytes = 0;
+
+    auto describe_ds = [&](const std::string &path) -> DatasetInfo {
+        auto desc = file.describe(path);
+        CHECK_MSG(desc.ok(), path + ": " + desc.error());
+        if (!desc.ok() || !desc.value().dataset) return {};
+        return *desc.value().dataset;
+    };
+    auto read_c = [&](const std::string &path, const CompoundSelection &sel,
+                      const ReadLimits &limits = ReadLimits{}) -> CompoundRead {
+        auto result = file.read_compound(path, sel, limits);
+        CHECK_MSG(result.ok(), "read_compound " + path + ": " + result.error());
+        if (!result.ok()) return {};
+        return result.take();
+    };
+    auto find_field = [](const CompoundRead &read, const std::string &name)
+        -> const CompoundFieldBuffer * {
+        for (const auto &field : read.fields) {
+            if (field.name == name) return &field;
+        }
+        return nullptr;
+    };
+
+    {
+        const auto info = describe_ds("/compound_rank1");
+        CHECK(info.type.type_class == TypeClass::Compound);
+        CHECK_U64(info.type.members.size(), 6);
+        CHECK_U64(info.type.size, 64);
+        const std::vector<std::string> names = {"label", "big", "status",
+                                                "id", "accel", "ratio"};
+        const std::vector<size_t> offsets = {36, 8, 4, 0, 48, 16};
+        for (size_t i = 0; i < names.size(); ++i) {
+            CHECK_TEXT(info.type.members[i].name, names[i]);
+            CHECK_U64(info.type.members[i].offset, offsets[i]);
+        }
+        const auto defaults = compound_default_fields(info.type);
+        CHECK(defaults == names);
+        const auto accel_support = analyze_compound_member(*info.type.members[4].type);
+        CHECK(accel_support.readable && accel_support.is_array &&
+              accel_support.kind == ValueKind::Float32);
+        CHECK_U64(accel_support.values_per_record, 3);
+
+        const CompoundRead r =
+            read_c("/compound_rank1", {0, 4, {"id", "label", "status", "big", "ratio", "accel"}},
+                   wide);
+        CHECK(r.state == ReadState::Success && r.count == 4);
+        CHECK_U64(r.fields.size(), 6);
+        CHECK_TEXT(r.fields[0].name, "id");
+        CHECK_TEXT(r.fields[5].name, "accel");
+        const auto *id = find_field(r, "id");
+        const auto *label = find_field(r, "label");
+        const auto *status = find_field(r, "status");
+        const auto *big = find_field(r, "big");
+        const auto *ratio = find_field(r, "ratio");
+        const auto *accel = find_field(r, "accel");
+        CHECK(id && label && status && big && ratio && accel);
+        if (id) CHECK(id->data.i64 == std::vector<int64_t>({0, 1, 2, 3}));
+        if (big) {
+            CHECK_U64(big->data.u64[1], 9007199254740993ULL);
+            CHECK_U64(big->data.u64[2], UINT64_MAX);
+            CHECK_U64(big->data.u64[3], UINT64_MAX - 2);
+        }
+        if (ratio) {
+            CHECK_DOUBLE(ratio->data.f64[0], -10.0);
+            CHECK_DOUBLE(ratio->data.f64[1], -9.75);
+        }
+        if (status) {
+            CHECK_TEXT(compound_cell_value(status->type, status->data, 0), "Normal (0)");
+            CHECK_TEXT(compound_cell_value(status->type, status->data, 1), "Warning (1)");
+            CHECK_TEXT(compound_cell_value(status->type, status->data, 2), "Critical (2)");
+            CHECK_TEXT(compound_cell_value(status->type, status->data, 3), "未定义 (7)");
+        }
+        if (label) {
+            CHECK_TEXT(compound_cell_value(label->type, label->data, 0), "alpha");
+            CHECK_TEXT(compound_cell_value(label->type, label->data, 1),
+                       "a\tb\n\"q\"\\中");
+            CHECK_TEXT(compound_cell_tsv(label->type, label->data, 1),
+                       "\"a\\tb\\n\\\"q\\\"\\\\中\"");
+            CHECK_TEXT(compound_cell_value(label->type, label->data, 2), "");
+        }
+        if (accel) {
+            CHECK(accel->type.type_class == TypeClass::Array);
+            CHECK(accel->data.kind == ValueKind::Float32);
+            CHECK_U64(accel->data.f32.size(), 12);
+            CHECK_DOUBLE(accel->data.f32[0], 0.5);
+            CHECK_DOUBLE(accel->data.f32[1], -0.25);
+            CHECK_DOUBLE(accel->data.f32[2], 0.0);
+            CHECK_DOUBLE(accel->data.f32[3], 1.5);
+            CHECK_DOUBLE(accel->data.f32[4], -1.25);
+            CHECK_DOUBLE(accel->data.f32[5], 0.125);
+            CHECK_TEXT(compound_cell_display(accel->type, accel->data, 1),
+                       "[1.5, -1.25, 0.125]");
+            CHECK_TEXT(compound_cell_value(accel->type, accel->data, 1),
+                       "[1.5, -1.25, 0.125]");
+            CHECK(compound_cell_detail(accel->type, accel->data, 1)
+                      .find("Array[3]") != std::string::npos);
+        }
+        const std::string tsv = compound_rows_tsv(r, {"id", "label", "accel", "status"}, 10);
+        std::istringstream in(tsv);
+        std::string line;
+        int line_count = 0;
+        while (std::getline(in, line)) {
+            ++line_count;
+            CHECK(std::count(line.begin(), line.end(), '\t') == 4);
+        }
+        CHECK(line_count == 5);
+        CHECK(tsv.find("10\t0\talpha\t[0.5, -0.25, 0]\tNormal (0)\n") != std::string::npos);
+        CHECK(tsv.find("11\t1\t\"a\\tb\\n\\\"q\\\"\\\\中\"\t[1.5, -1.25, 0.125]\tWarning (1)\n") !=
+              std::string::npos);
+        CHECK(tsv.find("13\t3\trow\t[3.5, -3.25, 0.375]\t未定义 (7)\n") != std::string::npos);
+    }
+    {
+        const CompoundRead page =
+            read_c("/compound_rank1", {1000, 5, {"ratio", "accel", "id"}}, wide);
+        CHECK(page.state == ReadState::Success && page.start == 1000 && page.count == 5);
+        CHECK_TEXT(page.fields[0].name, "ratio");
+        CHECK_TEXT(page.fields[1].name, "accel");
+        CHECK_TEXT(page.fields[2].name, "id");
+        const auto *id = find_field(page, "id");
+        const auto *accel = find_field(page, "accel");
+        CHECK(id && id->data.i64.front() == 1000 && id->data.i64.back() == 1004);
+        CHECK(accel && accel->data.f32.size() == 15);
+        CHECK(read_c("/compound_rank1", {1005, 1, {"id"}}, wide).state == ReadState::Error);
+        CHECK(read_c("/compound_rank1", {1004, 1, {"id"}}, wide).state == ReadState::Success);
+        CHECK(read_c("/compound_rank1", {0, 0, {"id"}}, wide).state == ReadState::Empty);
+        CompoundSelection sel{0, 1000, {"id", "accel"}};
+        CHECK(read_c("/compound_rank1", sel, ReadLimits{2999, 0, 0, true, false}).state ==
+              ReadState::OverBudget);
+        CHECK(read_c("/compound_rank1", sel, ReadLimits{3000, 0, 0, true, false}).state ==
+              ReadState::Success);
+    }
+    {
+        const CompoundRead r =
+            read_c("/compound_scalar_mixed", {0, 1, {"id", "label", "accel", "status"}}, wide);
+        CHECK(r.state == ReadState::Success && r.scalar_space && r.count == 1);
+        const auto *id = find_field(r, "id");
+        const auto *label = find_field(r, "label");
+        const auto *accel = find_field(r, "accel");
+        const auto *status = find_field(r, "status");
+        CHECK(id && id->data.i64[0] == 42);
+        CHECK(label && compound_cell_value(label->type, label->data, 0) == "标\t签\n\"x\"");
+        CHECK(status && compound_cell_value(status->type, status->data, 0) == "Critical (2)");
+        CHECK(accel && accel->data.f32.size() == 3);
+        if (accel) {
+            CHECK_TEXT(compound_cell_value(accel->type, accel->data, 0),
+                       "[0.125, -0.25, 0.5]");
+        }
+        const std::string tsv = compound_rows_tsv(r, {"id", "label", "accel"}, 0);
+        CHECK(tsv.find("0\t42\t\"标\\t签\\n\\\"x\\\"\"\t[0.125, -0.25, 0.5]\n") !=
+              std::string::npos);
+    }
+    {
+        const auto info = describe_ds("/compound_be_array2d");
+        CHECK_U64(info.type.members.size(), 5);
+        CHECK(info.type.members[3].type->array_dims == std::vector<uint64_t>({2, 3}));
+        CHECK(info.type.members[3].type->super &&
+              info.type.members[3].type->super->order == ByteOrder::Big);
+        const CompoundRead r =
+            read_c("/compound_be_array2d",
+                   {0, 5, {"u64_be", "status_u64_be", "scale", "array2d", "text"}}, wide);
+        CHECK(r.state == ReadState::Success && r.count == 5);
+        const auto *u64 = find_field(r, "u64_be");
+        const auto *status = find_field(r, "status_u64_be");
+        const auto *scale = find_field(r, "scale");
+        const auto *array2d = find_field(r, "array2d");
+        const auto *text = find_field(r, "text");
+        CHECK(u64 && status && scale && array2d && text);
+        if (u64) {
+            CHECK_U64(u64->data.u64[1], 9007199254740993ULL);
+            CHECK_U64(u64->data.u64[2], UINT64_MAX);
+            CHECK_U64(u64->data.u64[4], 18446744073709551613ULL);
+        }
+        if (status) {
+            CHECK_TEXT(compound_cell_value(status->type, status->data, 0), "Zero (0)");
+            CHECK_TEXT(compound_cell_value(status->type, status->data, 1),
+                       "Above53 (9007199254740993)");
+            CHECK_TEXT(compound_cell_value(status->type, status->data, 2),
+                       "Max (18446744073709551615)");
+            CHECK_TEXT(compound_cell_value(status->type, status->data, 3), "未定义 (7)");
+        }
+        if (scale) {
+            CHECK_DOUBLE(scale->data.f32[0], 1.25);
+            CHECK_DOUBLE(scale->data.f32[1], -2.5);
+            CHECK(scale->data.f32[3] == 0.0f && std::signbit(scale->data.f32[3]));
+            CHECK_DOUBLE(scale->data.f32[4], 1.0e10f);
+        }
+        if (array2d) {
+            CHECK(array2d->data.kind == ValueKind::Int64);
+            CHECK_U64(array2d->data.i64.size(), 30);
+            const std::vector<int64_t> expected = {100, 101, 102, 103, 104, 105};
+            CHECK(std::vector<int64_t>(array2d->data.i64.begin() + 6,
+                                       array2d->data.i64.begin() + 12) == expected);
+            CHECK_TEXT(compound_cell_display(array2d->type, array2d->data, 1), "Array[2 × 3]");
+            CHECK_TEXT(compound_cell_value(array2d->type, array2d->data, 1),
+                       "[[100, 101, 102], [103, 104, 105]]");
+            const std::string detail =
+                compound_cell_detail(array2d->type, array2d->data, 1);
+            CHECK(detail.find("[100, 101, 102]") != std::string::npos);
+            CHECK(detail.find("[103, 104, 105]") != std::string::npos);
+            const std::string tsv = compound_rows_tsv(r, {"array2d"}, 0);
+            CHECK(tsv.find("1\t[[100, 101, 102], [103, 104, 105]]\n") != std::string::npos);
+        }
+        if (text) {
+            CHECK_TEXT(compound_cell_value(text->type, text->data, 0), "abc");
+            CHECK_TEXT(compound_cell_value(text->type, text->data, 1), "a\tb");
+            CHECK_TEXT(compound_cell_value(text->type, text->data, 2), "q\"\\");
+            CHECK_TEXT(compound_cell_value(text->type, text->data, 3), "");
+            CHECK_TEXT(compound_cell_value(text->type, text->data, 4), "last");
+        }
+    }
+    {
+        const auto info = describe_ds("/compound_array_variants");
+        CHECK_U64(info.type.members.size(), 3);
+        CHECK(info.type.members[0].type->array_dims == std::vector<uint64_t>({2}));
+        CHECK(info.type.members[1].type->array_dims == std::vector<uint64_t>({2}));
+        CHECK(info.type.members[2].type->array_dims == std::vector<uint64_t>({2}));
+        const CompoundRead r =
+            read_c("/compound_array_variants", {0, 2, {"enum_arr", "str_arr", "int_arr"}}, wide);
+        CHECK(r.state == ReadState::Success && r.count == 2);
+        const auto *enum_arr = find_field(r, "enum_arr");
+        const auto *str_arr = find_field(r, "str_arr");
+        const auto *int_arr = find_field(r, "int_arr");
+        CHECK(enum_arr && str_arr && int_arr);
+        if (enum_arr) {
+            CHECK(enum_arr->type.type_class == TypeClass::Array &&
+                  enum_arr->type.super &&
+                  enum_arr->type.super->type_class == TypeClass::Enum);
+            CHECK(enum_arr->data.kind == ValueKind::Int64);
+            CHECK_U64(enum_arr->data.i64.size(), 4);
+            CHECK(enum_arr->data.i64 == std::vector<int64_t>({0, 2, 7, -7}));
+            const std::string s0 = compound_cell_display(enum_arr->type, enum_arr->data, 0);
+            CHECK(s0.find("Normal (0)") != std::string::npos);
+            CHECK(s0.find("Critical (2)") != std::string::npos);
+            const std::string s1 = compound_cell_value(enum_arr->type, enum_arr->data, 1);
+            CHECK(s1.find("未定义 (7)") != std::string::npos);
+            CHECK(s1.find("Neg (-7)") != std::string::npos);
+        }
+        if (str_arr) {
+            CHECK(str_arr->type.type_class == TypeClass::Array &&
+                  str_arr->type.super &&
+                  str_arr->type.super->type_class == TypeClass::String);
+            CHECK(str_arr->data.kind == ValueKind::String);
+            CHECK_U64(str_arr->data.strings.size(), 4);
+            CHECK_U64(str_arr->data.strings[0].size(), 12);
+            CHECK_TEXT(decode_string(str_arr->data.strings[0], *str_arr->type.super).logical,
+                       "a\tb");
+            CHECK_TEXT(decode_string(str_arr->data.strings[1], *str_arr->type.super).logical,
+                       "中文");
+            CHECK_TEXT(decode_string(str_arr->data.strings[2], *str_arr->type.super).logical,
+                       "q\"\\");
+            CHECK_TEXT(decode_string(str_arr->data.strings[3], *str_arr->type.super).logical,
+                       "line\n");
+            const std::string summary =
+                compound_cell_display(str_arr->type, str_arr->data, 1);
+            CHECK(summary.find('\t') == std::string::npos);
+            CHECK(summary.find('\n') == std::string::npos);
+            const std::string full = compound_cell_value(str_arr->type, str_arr->data, 1);
+            CHECK(full.find('\n') != std::string::npos);
+            const std::string tsv = compound_cell_tsv(str_arr->type, str_arr->data, 1);
+            CHECK(tsv.find('\t') == std::string::npos);
+            CHECK(tsv.find('\n') == std::string::npos);
+            CHECK(tsv.find("\\n") != std::string::npos);
+        }
+        if (int_arr) {
+            CHECK(int_arr->data.kind == ValueKind::UInt64);
+            CHECK(int_arr->data.u64 == std::vector<uint64_t>({1, 65535, 0, 42}));
+            CHECK_TEXT(compound_cell_display(int_arr->type, int_arr->data, 0),
+                       "[1, 65535]");
+            CHECK_TEXT(compound_cell_value(int_arr->type, int_arr->data, 1), "[0, 42]");
+        }
+        const std::string tsv = compound_rows_tsv(r, {"int_arr", "enum_arr"}, 0);
+        std::istringstream in(tsv);
+        std::string line;
+        int lines = 0;
+        while (std::getline(in, line)) {
+            ++lines;
+            CHECK(std::count(line.begin(), line.end(), '\t') == 2);
+        }
+        CHECK(lines == 3);
+        CHECK(tsv.find("0\t[1, 65535]\t[Normal (0), Critical (2)]\n") != std::string::npos);
+        CHECK(tsv.find("1\t[0, 42]\t[未定义 (7), Neg (-7)]\n") != std::string::npos);
+    }
+    {
+        auto attrs = file.list_attributes("/compound_group");
+        CHECK(attrs.ok());
+        if (attrs.ok()) {
+            const auto *scalar = find_array_attr(attrs.value(), "grp_comp_scalar");
+            const auto *rank1 = find_array_attr(attrs.value(), "grp_comp_rank1");
+            const auto *rank2 = find_array_attr(attrs.value(), "grp_comp_rank2");
+            CHECK(scalar && rank1 && rank2);
+            if (scalar) {
+                auto r = file.read_compound_attribute("/compound_group", scalar->name,
+                                                      {0, 0, {"id", "label", "accel"}}, wide);
+                CHECK(r.ok() && r.value().state == ReadState::Success);
+                if (r.ok()) {
+                    const auto *label = find_field(r.value(), "label");
+                    const auto *accel = find_field(r.value(), "accel");
+                    CHECK(label && compound_cell_value(label->type, label->data, 0) ==
+                                        "grp\tattr");
+                    CHECK(accel && accel->data.f32.size() == 3);
+                }
+            }
+            if (rank1) {
+                auto r = file.read_compound_attribute(
+                    "/compound_group", rank1->name, {0, 0, {"id", "accel", "status"}}, wide);
+                CHECK(r.ok() && r.value().state == ReadState::Success);
+                if (r.ok()) {
+                    CHECK_U64(r.value().count, 3);
+                    const auto *accel = find_field(r.value(), "accel");
+                    CHECK(accel && accel->data.f32.size() == 9);
+                    const auto *status = find_field(r.value(), "status");
+                    CHECK(status && compound_cell_value(status->type, status->data, 1) ==
+                                        "Critical (2)");
+                }
+            }
+            if (rank2) {
+                auto r = file.read_compound_attribute("/compound_group", rank2->name,
+                                                      {0, 0, {"id"}}, wide);
+                CHECK(r.ok() && r.value().state == ReadState::Unsupported);
+            }
+        }
+        const auto standalone_scalar = describe_ds("/standalone_array_scalar");
+        const DataRead s = read_dataset(file, "/standalone_array_scalar", {}, wide);
+        CHECK(s.state == ReadState::Success);
+        if (s.state == ReadState::Success) {
+            CHECK_TEXT(format_array_summary(standalone_scalar.type, s.data, 0),
+                       "[7.5, -1.5, 2.25]");
+        }
+        const auto standalone_rank1 = describe_ds("/standalone_array_rank1");
+        const DataRead r = read_dataset(file, "/standalone_array_rank1",
+                                        full_selection(standalone_rank1.space), wide);
+        CHECK(r.state == ReadState::Success && r.data.f32.size() == 18);
+        if (r.state == ReadState::Success) {
+            CHECK_TEXT(format_array_full(standalone_rank1.type, r.data, 6),
+                       "[[10, 11, 12], [13, 14, 15]]");
+        }
+        auto root_attrs = file.list_attributes("/");
+        CHECK(root_attrs.ok());
+        if (root_attrs.ok()) {
+            const auto *scalar = find_array_attr(root_attrs.value(),
+                                                 "standalone_array_attr_scalar");
+            const auto *rank1 = find_array_attr(root_attrs.value(),
+                                                "standalone_array_attr_rank1");
+            CHECK(scalar && rank1);
+            if (scalar) {
+                auto ar = file.read_attribute("/", scalar->name, wide);
+                CHECK(ar.ok() && ar.value().state == ReadState::Success);
+                if (ar.ok()) CHECK(ar.value().data.i64 ==
+                                   std::vector<int64_t>({1, 2, 3, 4, 5, 6}));
+            }
+            if (rank1) {
+                auto ar = file.read_attribute("/", rank1->name, wide);
+                CHECK(ar.ok() && ar.value().state == ReadState::Success);
+                if (ar.ok()) CHECK_U64(ar.value().data.f32.size(), 18);
+            }
+        }
+        auto ds_attrs = file.list_attributes("/standalone_array_scalar");
+        CHECK(ds_attrs.ok());
+        if (ds_attrs.ok()) {
+            const auto *comp_attr = find_array_attr(ds_attrs.value(), "ds_comp_scalar");
+            const auto *arr_attr = find_array_attr(ds_attrs.value(), "ds_array_attr_rank1");
+            CHECK(comp_attr && arr_attr);
+            if (comp_attr) {
+                auto r = file.read_compound_attribute("/standalone_array_scalar", comp_attr->name,
+                                                      {0, 0, {"id", "accel"}}, wide);
+                CHECK(r.ok() && r.value().state == ReadState::Success);
+                if (r.ok()) {
+                    const auto *accel = find_field(r.value(), "accel");
+                    CHECK(accel && accel->data.f32.size() == 3);
+                }
+            }
+            if (arr_attr) {
+                auto r = file.read_attribute("/standalone_array_scalar", arr_attr->name, wide);
+                CHECK(r.ok() && r.value().state == ReadState::Success);
+                if (r.ok()) CHECK_U64(r.value().data.f32.size(), 4);
+            }
+        }
+    }
+}
+
+void test_array_session() {
+    using namespace h5b::core;
+    using namespace h5b::doc;
+    using namespace h5b::viewer;
+
+    auto opened = FileSession::open(sample_path("arrays.h5"));
+    CHECK(opened.ok());
+    if (!opened.ok()) return;
+    auto session = opened.take();
+    std::string error;
+
+    CHECK(session->navigate_to_path("/scalar_f32_3", error));
+    {
+        DatasetViewState &view = *session->dataset_view();
+        CHECK(view.info && view.info->type.type_class == TypeClass::Array);
+        CHECK(view.array_plan.state == ReadState::Success && view.array_plan.read_allowed);
+        CHECK(view.array_read_attempted && view.array_read.state == ReadState::Success);
+        CHECK_U64(view.array_read.data.f32.size(), 3);
+        CHECK_U64(session->stats().dataset_read_executions, 1);
+        CHECK(!supports_plot_view(*view.info));
+        CHECK(!supports_heatmap_view(*view.info));
+        CHECK(!session->set_dataset_view_mode(DatasetViewMode::Curve, error));
+        CHECK(error.find("Array") != std::string::npos);
+        CHECK(!session->set_dataset_view_mode(DatasetViewMode::Heatmap, error));
+        CHECK(view.view_mode == DatasetViewMode::Table);
+        RangeViewState range;
+        CHECK(!session->set_dataset_range(range, error));
+        CHECK(error.find("Array") != std::string::npos);
+
+        const ObjectPreview p = session->preview_for_location(true);
+        CHECK(p.kind == PreviewKind::NumericArray);
+        CHECK_TEXT(p.text, "[1.5, -2.25, 3.75]");
+        CHECK(p.has_full_value && p.full_value == p.text);
+    }
+
+    CHECK(session->navigate_to_path("/rank1_f32_2x3", error));
+    {
+        DatasetViewState &view = *session->dataset_view();
+        CHECK(view.array_plan.state == ReadState::Success);
+        CHECK_U64(view.array_plan.record_count, 4);
+        CHECK_U64(view.array_read.data.f32.size(), 24);
+        const uint64_t exec_before = session->stats().dataset_read_executions;
+        CHECK(session->set_array_view_state(view.array, error));
+        CHECK_U64(session->stats().dataset_read_executions, exec_before);
+
+        viewer::ArrayViewState paged;
+        paged.page_size = 2;
+        paged.record_start = 2;
+        CHECK(session->set_array_view_state(paged, error));
+        CHECK_U64(session->dataset_view()->array_plan.record_start, 2);
+        CHECK_U64(session->dataset_view()->array_plan.record_count, 2);
+        CHECK_U64(session->dataset_view()->array_read.data.f32.size(), 12);
+        CHECK_DOUBLE(session->dataset_view()->array_read.data.f32[0], 12.0);
+        CHECK_U64(session->stats().dataset_read_executions, exec_before + 1);
+
+        viewer::ArrayViewState other = paged;
+        other.record_start = 1;
+        CHECK(session->set_array_view_state(other, error));
+        CHECK_U64(session->stats().dataset_read_executions, exec_before + 2);
+        CHECK_DOUBLE(session->dataset_view()->array_read.data.f32[0], 6.0);
+        CHECK(session->set_array_view_state(paged, error));
+        CHECK_U64(session->stats().dataset_read_executions, exec_before + 2);
+
+        viewer::ArrayViewState invalid = paged;
+        invalid.record_start = 99;
+        CHECK(!session->set_array_view_state(invalid, error));
+        CHECK(session->dataset_view()->array_plan.state == ReadState::InvalidRange);
+        CHECK_U64(session->dataset_view()->array.record_start, 99);
+        CHECK(!session->dataset_view()->array_read_attempted);
+        const uint64_t exec_invalid = session->stats().dataset_read_executions;
+        CHECK(!session->set_array_view_state(invalid, error));
+        CHECK_U64(session->stats().dataset_read_executions, exec_invalid);
+
+        // View state survives switching objects and resets on refresh.
+        CHECK(session->navigate_to_path("/scalar_f32_3", error));
+        CHECK(session->navigate_to_path("/rank1_f32_2x3", error));
+        CHECK_U64(session->dataset_view()->array.page_size, 2);
+        CHECK_U64(session->dataset_view()->array.record_start, 99);
+        viewer::ArrayViewState fixed = paged;
+        CHECK(session->set_array_view_state(fixed, error));
+        CHECK(session->refresh_location(error));
+        CHECK_U64(session->dataset_view()->array.page_size,
+                 default_settings().display.page_1d_default_elements);
+        CHECK_U64(session->dataset_view()->array.record_start, 0);
+        CHECK(session->dataset_view()->array_plan.state == ReadState::Success);
+    }
+
+    // Preview summaries/truncation for all root Dataset kinds.
+    CHECK(session->navigate_to_path("/", error));
+    {
+        const auto listing = session->current_listing();
+        CHECK(listing != nullptr);
+        if (listing) {
+            const auto *scalar = find_entry(*listing, "scalar_f32_3");
+            const auto *rank1 = find_entry(*listing, "rank1_f32_2x3");
+            const auto *rank2 = find_entry(*listing, "rank2_metadata_i32");
+            const auto *unsupported = find_entry(*listing, "unsupported_nested_array");
+            const auto *paged = find_entry(*listing, "rank1_i16_3_paged");
+            CHECK(scalar && rank1 && rank2 && unsupported && paged);
+            if (scalar) {
+                const auto p = session->preview_for_entry(*scalar, true);
+                CHECK(p.kind == PreviewKind::NumericArray);
+                CHECK_TEXT(p.text, "[1.5, -2.25, 3.75]");
+                CHECK(p.has_full_value && !p.truncated);
+            }
+            if (rank1) {
+                const auto p = session->preview_for_entry(*rank1, true);
+                CHECK(p.kind == PreviewKind::NumericArray);
+                CHECK(p.truncated && !p.has_full_value);
+                CHECK(p.text.find("Array[2 × 3]") != std::string::npos);
+                CHECK(p.detail.find("仅显示前 1 条记录") != std::string::npos);
+            }
+            if (rank2) {
+                const auto p = session->preview_for_entry(*rank2, true);
+                CHECK(p.kind == PreviewKind::Unsupported);
+                CHECK(p.detail.find("Rank 2+") != std::string::npos);
+            }
+            if (unsupported) {
+                const auto p = session->preview_for_entry(*unsupported, true);
+                CHECK(p.kind == PreviewKind::Unsupported);
+                CHECK(p.detail.find("嵌套 Array") != std::string::npos);
+            }
+            if (paged) {
+                const auto p = session->preview_for_entry(*paged, true);
+                CHECK(p.kind == PreviewKind::NumericArray);
+                CHECK(p.truncated && !p.has_full_value);
+                CHECK(p.text.find("[1, 2, 3]") != std::string::npos);
+                CHECK(p.detail.find("仅显示前 2 条记录") != std::string::npos);
+                CHECK(p.detail.find("2,501") != std::string::npos);
+            }
+        }
+    }
+
+    // Budget-dependent Array reads + failure signature isolation + retry.
+    CHECK(session->navigate_to_path("/rank1_i16_3_paged", error));
+    {
+        DatasetViewState &view = *session->dataset_view();
+        CHECK(view.array_plan.state == ReadState::Success);
+        CHECK_U64(view.array_plan.record_count, 1000);
+        CHECK_U64(view.array_read.data.i64.size(), 3000);
+        AppSettings tiny = default_settings();
+        tiny.resource.max_read_elements = 100;
+        session->apply_settings(tiny);
+        CHECK(session->dataset_view()->array_plan.state == ReadState::OverBudget);
+        CHECK(!session->dataset_view()->array_read_attempted);
+        session->apply_settings(AppSettings{});
+        CHECK(session->dataset_view()->array_plan.state == ReadState::Success);
+        CHECK(session->dataset_view()->array_read_attempted);
+
+        DataSelection sel;
+        sel.start = {0};
+        sel.count = {1}; // 3 internal values
+        ReadLimits small;
+        small.max_elements = 2;
+        small.max_bytes = 0;
+        small.max_vlen_alloc_bytes = 0;
+        small.allow_vlen = false;
+        const uint64_t exec_before = session->stats().dataset_read_executions;
+        const auto &failed =
+            session->read_array_dataset_cached("/rank1_f32_2x3", sel, small);
+        CHECK(failed.result_ok && failed.read.state == ReadState::OverBudget);
+        CHECK_U64(session->stats().dataset_read_executions, exec_before + 1);
+        ReadLimits larger;
+        larger.max_elements = 6;
+        larger.max_bytes = 0;
+        larger.max_vlen_alloc_bytes = 0;
+        larger.allow_vlen = false;
+        const auto &good = session->read_array_dataset_cached("/rank1_f32_2x3", sel, larger);
+        CHECK(good.result_ok && good.read.state == ReadState::Success);
+        CHECK_U64(session->stats().dataset_read_executions, exec_before + 2);
+        const auto &hit = session->read_array_dataset_cached("/rank1_f32_2x3", sel, larger);
+        CHECK(hit.result_ok && hit.read.state == ReadState::Success);
+        CHECK_U64(session->stats().dataset_read_executions, exec_before + 2);
+    }
+
+    // Array Attribute previews, auto vs explicit budget, error, object isolation
+    // and refresh/view-state lifecycle.
+    {
+        const auto &attrs = session->ensure_attributes("/attrs_group");
+        CHECK(attrs.loaded && !attrs.failed);
+        const auto *scalar = find_array_attr(attrs.list, "grp_scalar_arr_f32_3");
+        const auto *large = find_array_attr(attrs.list, "grp_large_arr_needs_explicit");
+        const auto *over = find_array_attr(attrs.list, "grp_over_budget_arr");
+        const auto *unsupported = find_array_attr(attrs.list, "grp_unsupported_arr_opaque");
+        const auto *rank2 = find_array_attr(attrs.list, "grp_rank2_arr_i32_3");
+        const auto *common_group = find_array_attr(attrs.list, "common_scalar_arr");
+        CHECK(scalar && large && over && unsupported && rank2 && common_group);
+        if (scalar) {
+            const ObjectPreview p = session->attribute_preview("/attrs_group", *scalar, true);
+            CHECK(p.kind == PreviewKind::NumericArray);
+            CHECK_TEXT(p.text, "[1.5, -2.25, 3.75]");
+            CHECK(p.has_full_value);
+        }
+        if (large) {
+            const ObjectPreview p = session->attribute_preview("/attrs_group", *large, true);
+            CHECK(p.kind == PreviewKind::NeedsExplicit);
+            CHECK(!p.has_value_for_copy);
+            const ArrayPlan preview_plan = plan_array_attribute(*large, false, session->settings());
+            CHECK(preview_plan.state == ReadState::NeedsExplicit);
+            const auto &preview_fail = session->read_array_attribute_cached(
+                "/attrs_group", large->name, preview_plan.limits);
+            CHECK(preview_fail.result_ok && preview_fail.read.state == ReadState::OverBudget);
+            const ArrayPlan explicit_plan = plan_array_attribute(*large, true, session->settings());
+            CHECK(explicit_plan.state == ReadState::Success);
+            const uint64_t exec_before = session->stats().attribute_read_executions;
+            const auto &cached = session->read_array_attribute_cached(
+                "/attrs_group", large->name, explicit_plan.limits);
+            CHECK(cached.result_ok && cached.read.state == ReadState::Success);
+            CHECK_U64(cached.read.data.i64.size(), 60);
+            CHECK_U64(session->stats().attribute_read_executions, exec_before + 1);
+            const auto &hit = session->read_array_attribute_cached(
+                "/attrs_group", large->name, explicit_plan.limits);
+            CHECK(hit.result_ok && hit.read.state == ReadState::Success);
+            CHECK_U64(session->stats().attribute_read_executions, exec_before + 1);
+
+            ArrayAttributeViewState view_state;
+            view_state.explicit_detail = true;
+            CHECK(session->set_array_attribute_view_state("/attrs_group", *large, view_state,
+                                                          error));
+            CHECK(session->array_attribute_view("/attrs_group", *large).explicit_detail);
+            CHECK(session->refresh_attributes("/attrs_group", error));
+            const auto &fresh_attrs = session->ensure_attributes("/attrs_group");
+            const auto *large_after =
+                find_array_attr(fresh_attrs.list, "grp_large_arr_needs_explicit");
+            CHECK(large_after != nullptr);
+            if (large_after) {
+                CHECK(!session->array_attribute_view("/attrs_group", *large_after)
+                           .explicit_detail);
+                const ObjectPreview p =
+                    session->attribute_preview("/attrs_group", *large_after, true);
+                CHECK(p.kind == PreviewKind::NeedsExplicit);
+            }
+        }
+        if (over) {
+            const ObjectPreview p = session->attribute_preview("/attrs_group", *over, true);
+            CHECK(p.kind == PreviewKind::NeedsExplicit);
+            const ArrayPlan explicit_plan = plan_array_attribute(*over, true, session->settings());
+            CHECK(explicit_plan.state == ReadState::OverBudget);
+        }
+        if (unsupported) {
+            const ObjectPreview p =
+                session->attribute_preview("/attrs_group", *unsupported, true);
+            CHECK(p.kind == PreviewKind::Unsupported);
+            CHECK(!p.has_value_for_copy);
+        }
+        if (rank2) {
+            const ObjectPreview p = session->attribute_preview("/attrs_group", *rank2, true);
+            CHECK(p.kind == PreviewKind::Unsupported);
+        }
+        if (common_group) {
+            auto root_attrs = session->ensure_attributes("/");
+            const auto *common_root = find_array_attr(root_attrs.list, "common_scalar_arr");
+            CHECK(common_root != nullptr);
+            if (common_root) {
+                const auto &r1 =
+                    session->read_array_attribute_cached("/", common_root->name,
+                                                         plan_array_attribute(*common_root, true,
+                                                                              session->settings())
+                                                             .limits);
+                const auto &r2 =
+                    session->read_array_attribute_cached("/attrs_group", common_group->name,
+                                                         plan_array_attribute(*common_group, true,
+                                                                              session->settings())
+                                                             .limits);
+                CHECK(r1.result_ok && r1.read.state == ReadState::Success);
+                CHECK(r2.result_ok && r2.read.state == ReadState::Success);
+                if (r1.result_ok && r2.result_ok) {
+                    CHECK(r1.read.data.i64 == std::vector<int64_t>({-1, 42}));
+                    CHECK(r2.read.data.i64 == std::vector<int64_t>({7, 8}));
+                }
+            }
+        }
+        if (scalar) {
+            // Object/attribute identity failure isolation: a missing attribute
+            // returns an Error preview state (not Unsupported/OverBudget).
+            AttributeInfo missing = *scalar;
+            missing.name = "missing_array_attr";
+            const ObjectPreview p = session->attribute_preview("/attrs_group", missing, true);
+            CHECK(p.kind == PreviewKind::Error);
+            CHECK(p.is_error);
+            CHECK(!p.detail.empty());
+        }
+    }
+
+    // Compound + Array session: field/order/cache isolation, pagination, preview.
+    {
+        auto comp_opened = FileSession::open(sample_path("comprehensive.h5"));
+        CHECK(comp_opened.ok());
+        if (comp_opened.ok()) {
+            auto comp = comp_opened.take();
+            CHECK(comp->navigate_to_path("/compound_rank1", error));
+            DatasetViewState &view = *comp->dataset_view();
+            CHECK_U64(view.compound.fields.size(), 6);
+            CHECK(view.compound_plan.state == ReadState::Success);
+            CHECK(view.read_attempted);
+            const auto *accel0 = [&]() -> const core::CompoundFieldBuffer * {
+                for (const auto &f : view.compound_read.fields)
+                    if (f.name == "accel") return &f;
+                return nullptr;
+            }();
+            CHECK(accel0 && accel0->data.f32.size() == 3000);
+            const uint64_t exec0 = comp->stats().dataset_read_executions;
+            CHECK(exec0 == 1);
+
+            CompoundViewState reordered = view.compound;
+            std::reverse(reordered.fields.begin(), reordered.fields.end());
+            CHECK(comp->set_compound_view_state(reordered, error));
+            CHECK_U64(comp->stats().dataset_read_executions, 1);
+            CompoundViewState subset = reordered;
+            subset.fields = {"accel", "id"};
+            CHECK(comp->set_compound_view_state(subset, error));
+            CHECK_U64(comp->stats().dataset_read_executions, 2);
+            CompoundViewState paged = subset;
+            paged.page_size = 5;
+            paged.record_start = 1000;
+            CHECK(comp->set_compound_view_state(paged, error));
+            CHECK_U64(comp->dataset_view()->compound_plan.count, 5);
+            CHECK_U64(comp->stats().dataset_read_executions, 3);
+            const auto *pid = [&]() -> const core::CompoundFieldBuffer * {
+                for (const auto &f : comp->dataset_view()->compound_read.fields)
+                    if (f.name == "id") return &f;
+                return nullptr;
+            }();
+            CHECK(pid && pid->data.i64.front() == 1000 && pid->data.i64.back() == 1004);
+            const auto *paccel = [&]() -> const core::CompoundFieldBuffer * {
+                for (const auto &f : comp->dataset_view()->compound_read.fields)
+                    if (f.name == "accel") return &f;
+                return nullptr;
+            }();
+            CHECK(paccel && paccel->data.f32.size() == 15);
+            CHECK_TEXT(compound_cell_display(paccel->type, paccel->data, 0),
+                       "[1000.5, -1000.25, 125]");
+            const std::string tsv = compound_rows_tsv(comp->dataset_view()->compound_read,
+                                                      {"id", "accel"}, 1000);
+            CHECK(tsv.find("1000\t1000\t[1000.5, -1000.25, 125]\n") != std::string::npos);
+            CompoundViewState tail = paged;
+            tail.record_start = 1004;
+            tail.page_size = 10;
+            CHECK(comp->set_compound_view_state(tail, error));
+            CHECK_U64(comp->dataset_view()->compound_plan.count, 1);
+            CHECK_U64(comp->stats().dataset_read_executions, 4);
+            CompoundViewState invalid = paged;
+            invalid.record_start = 1005;
+            CHECK(!comp->set_compound_view_state(invalid, error));
+            CHECK(comp->dataset_view()->compound_plan.state == ReadState::InvalidRange);
+            CHECK(!comp->dataset_view()->read_attempted);
+            CHECK_U64(comp->stats().dataset_read_executions, 4);
+            CHECK(!comp->set_dataset_view_mode(DatasetViewMode::Curve, error));
+            CHECK(error.find("Compound") != std::string::npos);
+            CHECK(!comp->set_dataset_view_mode(DatasetViewMode::Heatmap, error));
+            CHECK(comp->refresh_location(error));
+            CHECK_U64(comp->dataset_view()->compound.fields.size(), 6);
+            CHECK_U64(comp->dataset_view()->compound.record_start, 0);
+            CHECK(comp->dataset_view()->compound_plan.state == ReadState::Success);
+
+            // Preview with Array member stays bounded (2 records <= list budget).
+            CHECK(comp->navigate_to_path("/", error));
+            const auto listing = comp->current_listing();
+            if (listing) {
+                const auto *entry = find_entry(*listing, "compound_rank1");
+                CHECK(entry != nullptr);
+                if (entry) {
+                    const ObjectPreview p = comp->preview_for_entry(*entry, true);
+                    CHECK(p.kind == PreviewKind::Compound);
+                    CHECK(p.truncated);
+                    CHECK(p.text.find("accel=") != std::string::npos);
+                }
+            }
+        }
+    }
+
+    // Multi-file tab cache isolation + session close handle release.
+    {
+        auto comp_opened = FileSession::open(sample_path("comprehensive.h5"));
+        CHECK(comp_opened.ok());
+        std::unique_ptr<FileSession> other;
+        if (comp_opened.ok()) other = comp_opened.take();
+        auto arrays_opened = FileSession::open(sample_path("arrays.h5"));
+        CHECK(arrays_opened.ok());
+        std::unique_ptr<FileSession> third;
+        if (arrays_opened.ok()) third = arrays_opened.take();
+        if (third) {
+            third->reset_stats();
+            DataSelection sel;
+            sel.start = {0};
+            sel.count = {1};
+            ReadLimits limits;
+            limits.max_elements = 6;
+            const auto &r = third->read_array_dataset_cached("/rank1_f32_2x3", sel, limits);
+            CHECK(r.result_ok && r.read.state == ReadState::Success);
+            CHECK_U64(third->stats().dataset_read_executions, 1);
+            const auto &hit = third->read_array_dataset_cached("/rank1_f32_2x3", sel, limits);
+            CHECK(hit.result_ok);
+            CHECK_U64(third->stats().dataset_read_executions, 1);
+        }
+        if (other) {
+            CHECK(other->navigate_to_path("/compound_rank1", error));
+            CHECK(other->dataset_view()->compound_plan.state == ReadState::Success);
+        }
+        // Closing one tab does not disturb the other.
+        third.reset();
+        if (other) {
+            CHECK(other->navigate_to_path("/", error));
+            CHECK(other->current_listing() != nullptr);
+        }
+        CHECK(session->navigate_to_path("/scalar_f32_3", error));
+        CHECK(session->dataset_view()->array_read.state == ReadState::Success);
+    }
+    {
+        auto count_open_objects = []() -> ssize_t {
+            return H5Fget_obj_count(static_cast<hid_t>(H5F_OBJ_ALL), H5F_OBJ_ALL);
+        };
+        const ssize_t baseline = count_open_objects();
+        {
+            auto handle_session = open_session_sample("arrays.h5");
+            std::string e;
+            CHECK(handle_session->navigate_to_path("/rank1_f32_2x3", e));
+            (void)handle_session->preview_for_location(true);
+            (void)handle_session->ensure_attributes("/attrs_group");
+            CHECK(handle_session->navigate_to_path("/scalar_f32_3", e));
+            (void)handle_session->ensure_attributes("/scalar_f32_3");
+            const auto &attrs = handle_session->ensure_attributes("/attrs_group");
+            const auto *large = find_array_attr(attrs.list, "grp_large_arr_needs_explicit");
+            if (large) {
+                (void)handle_session->read_array_attribute_cached(
+                    "/attrs_group", large->name, plan_array_attribute(*large, true,
+                                                                     handle_session->settings())
+                                              .limits);
+            }
+        }
+        CHECK_U64(static_cast<uint64_t>(count_open_objects()),
+                  static_cast<uint64_t>(baseline));
+    }
+}
+
 } // namespace
 
 } // namespace
@@ -8060,7 +10085,8 @@ int main() {
     std::vector<std::pair<std::string, std::string>> snapshots;
     for (const char *name : {"basic.h5", "types.h5", "containers.h5", "ranges.h5",
                              "plots.h5", "h04_2.h5", "enums.h5", "compounds.h5",
-                             "special.h5", "vds_source.h5"}) {
+                             "arrays.h5", "comprehensive.h5", "special.h5",
+                             "vds_source.h5"}) {
         const std::string path = sample_path(name);
         snapshots.emplace_back(path, read_whole_file(path));
     }
@@ -8080,6 +10106,10 @@ int main() {
     test_enums_file();
     test_compounds_file();
     test_compound_session();
+    test_array_model();
+    test_arrays_file();
+    test_comprehensive_file();
+    test_array_session();
     test_session_cache_retry_after_preview_budget();
     test_range_model();
     test_ranges_file_paging();

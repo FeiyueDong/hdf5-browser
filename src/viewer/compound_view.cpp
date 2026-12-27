@@ -1,5 +1,6 @@
 #include "viewer/compound_view.hpp"
 
+#include "viewer/array_view.hpp"
 #include "viewer/format.hpp"
 #include "viewer/range_view.hpp"
 #include "viewer/text.hpp"
@@ -30,43 +31,6 @@ const core::TypeMember *find_member(const core::TypeInfo &type, const std::strin
     return nullptr;
 }
 
-void append_type_signature(const core::TypeInfo &type, std::string &out, int depth) {
-    if (depth > 32) {
-        out += "trunc;";
-        return;
-    }
-    out += "C" + std::to_string(static_cast<int>(type.type_class)) + ';';
-    out += "S" + std::to_string(type.size) + (type.size_known ? "k" : "u") + ';';
-    out += "v" + std::to_string(type.variable_length ? 1 : 0) + ';';
-    out += "g" + std::to_string(static_cast<int>(type.sign)) + ';';
-    out += "o" + std::to_string(static_cast<int>(type.order)) + ';';
-    out += "p" + std::to_string(type.precision) + "b" + std::to_string(type.bit_offset) + ';';
-    out += "r" + std::to_string(static_cast<int>(type.str_pad)) + '/';
-    out += std::to_string(static_cast<int>(type.cset)) + ';';
-    out += "op" + std::to_string(type.opaque_tag_known ? 1 : 0) + ':' +
-           std::to_string(type.opaque_tag.size()) + ':' + type.opaque_tag + ';';
-    out += "e" + std::to_string(type.enum_members.size()) + ':';
-    for (const auto &member : type.enum_members) {
-        out += std::to_string(member.name.size()) + ':' + member.name + '=';
-        for (uint8_t byte : member.raw_value) out += std::to_string(byte) + ',';
-        out += ';';
-    }
-    out += "a" + std::to_string(type.array_dims.size()) + ':';
-    for (uint64_t dim : type.array_dims) out += std::to_string(dim) + ',';
-    out += ";m" + std::to_string(type.members.size()) + ':';
-    for (const auto &member : type.members) {
-        out += std::to_string(member.name.size()) + ':' + member.name + '@' +
-               std::to_string(member.offset) + '=';
-        if (member.type) append_type_signature(*member.type, out, depth + 1);
-        out += ';';
-    }
-    if (type.super) {
-        out += "u=";
-        append_type_signature(*type.super, out, depth + 1);
-    }
-    out += ';';
-}
-
 std::string shape_note(const core::SpaceInfo &space) { return core::format_shape_text(space); }
 
 void add_field_supports(const core::TypeInfo &type, const std::vector<std::string> &fields,
@@ -80,6 +44,38 @@ void add_field_supports(const core::TypeInfo &type, const std::vector<std::strin
         if (!support.readable) continue;
         supports.push_back(support);
     }
+}
+
+struct CompoundArrayElementBudget {
+    bool overflow = false;
+    bool exceeded = false;
+    std::string field;
+    uint64_t values = 0;
+};
+
+CompoundArrayElementBudget check_compound_array_elements(
+    const core::TypeInfo &type, const std::vector<std::string> &fields, uint64_t record_count,
+    uint64_t max_elements) {
+    CompoundArrayElementBudget out;
+    for (const std::string &name : fields) {
+        const core::TypeMember *member = find_member(type, name);
+        if (!member || !member->type) continue;
+        const auto support = core::analyze_compound_member(*member->type);
+        if (!support.readable || !support.is_array || support.values_per_record <= 1) continue;
+        uint64_t values = 0;
+        if (!core::checked_mul_u64(record_count, support.values_per_record, values)) {
+            out.overflow = true;
+            out.field = name;
+            return out;
+        }
+        if (max_elements != 0 && values > max_elements) {
+            out.exceeded = true;
+            out.field = name;
+            out.values = values;
+            return out;
+        }
+    }
+    return out;
 }
 
 bool can_estimate(const core::TypeInfo &type, const std::vector<std::string> &fields,
@@ -234,9 +230,7 @@ std::string canonical_compound_fields(const std::vector<std::string> &fields) {
 }
 
 std::string compound_type_signature(const core::TypeInfo &type) {
-    std::string out;
-    append_type_signature(type, out, 0);
-    return out;
+    return type_signature(type);
 }
 
 CompoundPlan plan_compound_dataset(const core::DatasetInfo &info, const CompoundViewState &state,
@@ -360,6 +354,23 @@ CompoundPlan plan_compound_dataset(const core::DatasetInfo &info, const Compound
                     limit_text(cfg.resource.max_read_elements) + "。";
         return plan;
     }
+    {
+        const auto array_budget = check_compound_array_elements(
+            type, normalized, count, cfg.resource.max_read_elements);
+        if (array_budget.overflow) {
+            plan.state = ReadState::OverBudget;
+            plan.note = "Compound Array 成员 '" + array_budget.field + "' 基础元素数量计算溢出。";
+            return plan;
+        }
+        if (array_budget.exceeded) {
+            plan.state = ReadState::OverBudget;
+            plan.note = "Compound Array 成员 '" + array_budget.field + "' 基础元素数量 " +
+                        format_count(array_budget.values) + "（记录 " + format_count(count) +
+                        " × 内部元素）超过单次上限 " +
+                        limit_text(cfg.resource.max_read_elements) + "。";
+            return plan;
+        }
+    }
     if (budget_exceeded(layout.total_bytes, cfg.resource.max_read_bytes)) {
         plan.state = ReadState::OverBudget;
         plan.note = "Compound 读取需要 " + format_count(layout.total_bytes) +
@@ -468,12 +479,24 @@ CompoundPlan plan_compound_attribute(const core::AttributeInfo &info,
     plan.final_bytes = layout.final_bytes;
     plan.total_bytes = layout.total_bytes;
 
-    const std::string over_reason =
+    const auto array_budget =
+        check_compound_array_elements(type, normalized, records, max_elements);
+    if (array_budget.overflow) {
+        plan.state = ReadState::OverBudget;
+        plan.note = "Compound Array 成员 '" + array_budget.field + "' 基础元素数量计算溢出。";
+        return plan;
+    }
+    std::string over_reason =
         "Compound 属性内容（" + format_count(records) + " 条记录，需要 " +
         format_count(layout.total_bytes) + " 字节：临时记录缓冲 " +
         format_count(layout.temporary_bytes) + " 字节 + 字段结果缓冲 " +
         format_count(layout.final_bytes) + " 字节）";
-    const bool over_elements = budget_exceeded(records, max_elements);
+    if (array_budget.exceeded) {
+        over_reason += "；Array 成员 '" + array_budget.field + "' 基础元素数量 " +
+                       format_count(array_budget.values) + " 超过单次上限";
+    }
+    const bool over_elements =
+        budget_exceeded(records, max_elements) || array_budget.exceeded;
     const bool over_bytes = budget_exceeded(layout.total_bytes, max_bytes);
     if (over_elements || over_bytes) {
         if (!explicit_detail) {
@@ -506,6 +529,12 @@ uint64_t compound_last_start(const Paged1DNav &nav) { return paged_last_start(na
 
 std::string compound_cell_display(const core::TypeInfo &type, const core::DataBuffer &buffer,
                                   size_t index) {
+    if (type.type_class == TypeClass::Array) {
+        uint64_t base = 0;
+        if (!core::value_flat_index(type, static_cast<uint64_t>(index), 0, base)) return {};
+        if (base > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) return {};
+        return format_array_summary(type, buffer, static_cast<size_t>(base));
+    }
     if (type.type_class == TypeClass::String) {
         if (index >= buffer.strings.size()) return {};
         const DecodedString decoded = decode_string(buffer.strings[index], type);
@@ -514,8 +543,25 @@ std::string compound_cell_display(const core::TypeInfo &type, const core::DataBu
     return format_value(type, buffer, index, false);
 }
 
+std::string compound_cell_detail(const core::TypeInfo &type, const core::DataBuffer &buffer,
+                                 size_t index) {
+    if (type.type_class == TypeClass::Array) {
+        uint64_t base = 0;
+        if (!core::value_flat_index(type, static_cast<uint64_t>(index), 0, base)) return {};
+        if (base > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) return {};
+        return format_array_detail(type, buffer, static_cast<size_t>(base));
+    }
+    return compound_cell_display(type, buffer, index);
+}
+
 std::string compound_cell_value(const core::TypeInfo &type, const core::DataBuffer &buffer,
                                 size_t index) {
+    if (type.type_class == TypeClass::Array) {
+        uint64_t base = 0;
+        if (!core::value_flat_index(type, static_cast<uint64_t>(index), 0, base)) return {};
+        if (base > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) return {};
+        return format_array_full(type, buffer, static_cast<size_t>(base));
+    }
     if (type.type_class == TypeClass::String) {
         if (index >= buffer.strings.size()) return {};
         return decode_string(buffer.strings[index], type).logical;
