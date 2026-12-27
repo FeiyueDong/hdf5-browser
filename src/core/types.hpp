@@ -74,10 +74,17 @@ TypeInfo describe_type_id(hid_t type_id);
 enum class ValueKind { Int64, UInt64, Float32, Float64, String };
 
 // Returns the value kind if the type is one of the supported standard integer,
-// floating point or (fixed/variable-length) string types. Non-standard
-// precision, other byte orders, other string character sets and all complex
-// container classes return nullopt.
+// floating point or (fixed/variable-length) string types. An Enum is supported
+// when its base (super) type is a supported standard integer; it maps to the
+// base integer's Int64 or UInt64 value kind without introducing a separate
+// ValueKind::Enum. Non-standard precision, other byte orders, other string
+// character sets and all complex container classes return nullopt.
 std::optional<ValueKind> supported_value_kind(const TypeInfo &type);
+
+// Returns the storage base type used to materialize and format a supported
+// value: for Enum this is its base integer type (TypeInfo.super), otherwise the
+// type itself. Returns null for an Enum without a valid base type.
+const TypeInfo *value_base_type(const TypeInfo &type);
 
 // True if the type or any nested member/element uses variable-length storage.
 bool type_is_variable_size(const TypeInfo &type);

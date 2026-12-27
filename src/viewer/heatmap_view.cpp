@@ -100,6 +100,7 @@ bool is_valid_heatmap_colormap(int colormap) {
 
 bool supports_heatmap_view(const core::DatasetInfo &info) {
     if (info.content_read_blocked) return false;
+    if (info.type.type_class == core::TypeClass::Enum) return false;
     const auto kind = core::supported_value_kind(info.type);
     if (!kind || !is_numeric_value_kind(*kind)) return false;
     const auto &space = info.space;
@@ -139,6 +140,10 @@ HeatmapPlan plan_heatmap_data(const core::DatasetInfo &info, const RangeViewStat
                                   info.content_block_reason.empty() ? "按访问策略仅展示元数据"
                                                                     : info.content_block_reason,
                                   range, info);
+    }
+    if (info.type.type_class == core::TypeClass::Enum) {
+        return heatmap_plan_error(ReadState::Unsupported,
+                                  "Enum 枚举数据为离散类别，暂不支持热图视图。", range, info);
     }
     const auto kind = core::supported_value_kind(info.type);
     if (!kind || !is_numeric_value_kind(*kind)) {

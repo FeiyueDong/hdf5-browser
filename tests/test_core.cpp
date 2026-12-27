@@ -689,7 +689,11 @@ void test_containers_file() {
         CHECK(found_red && found_unknown);
         CHECK(viewer::type_name_short(type).find("Enum") != std::string::npos);
         const DataRead read = read_dataset(file, "/enum_scalar", {}, ReadLimits{});
-        CHECK(read.state == ReadState::Unsupported);
+        CHECK(read.state == ReadState::Success);
+        CHECK(read.data.kind == ValueKind::Int64);
+        if (!read.data.i64.empty()) CHECK_I64(read.data.i64[0], 1);
+        CHECK_TEXT(viewer::format_value(type, read.data, 0), "Green (1)");
+        CHECK(core::supported_value_kind(type) == ValueKind::Int64);
     }
     // Compound.
     {
@@ -1487,6 +1491,1082 @@ core::DatasetInfo make_dataset_info(core::TypeInfo type, core::SpaceInfo space) 
         }
     }
     return info;
+}
+
+core::TypeInfo make_enum_type(core::TypeInfo base,
+                              std::vector<std::pair<std::string, std::vector<uint8_t>>> members) {
+    core::TypeInfo type;
+    type.type_class = core::TypeClass::Enum;
+    type.size = base.size;
+    type.size_known = base.size_known;
+    type.super = std::make_shared<core::TypeInfo>(base);
+    for (auto &item : members) {
+        core::EnumMember member;
+        member.name = std::move(item.first);
+        member.raw_value = std::move(item.second);
+        type.enum_members.push_back(std::move(member));
+    }
+    return type;
+}
+
+std::vector<uint8_t> int_bytes(uint64_t raw, size_t size, bool big) {
+    std::vector<uint8_t> out(size, 0);
+    for (size_t i = 0; i < size; ++i) {
+        const uint8_t byte = static_cast<uint8_t>((raw >> (8 * i)) & 0xFF);
+        if (big) {
+            out[size - 1 - i] = byte;
+        } else {
+            out[i] = byte;
+        }
+    }
+    return out;
+}
+
+void test_enum_model() {
+    using namespace h5b::core;
+    using namespace h5b::viewer;
+
+    // Enum value kind follows the supported base integer type exactly.
+    for (size_t size : {size_t{1}, size_t{2}, size_t{4}, size_t{8}}) {
+        for (bool is_signed : {true, false}) {
+            for (ByteOrder order : {ByteOrder::Little, ByteOrder::Big}) {
+                TypeInfo base = make_int_type(size, is_signed);
+                base.order = order;
+                TypeInfo type = make_enum_type(base, {{"A", std::vector<uint8_t>(size, 0)}});
+                const auto kind = supported_value_kind(type);
+                CHECK(kind.has_value());
+                if (kind) {
+                    CHECK(*kind == (is_signed ? ValueKind::Int64 : ValueKind::UInt64));
+                }
+                CHECK(value_base_type(type) == type.super.get());
+            }
+        }
+    }
+    {
+        TypeInfo base = make_int_type(4, true);
+        TypeInfo no_super;
+        no_super.type_class = TypeClass::Enum;
+        no_super.size = 4;
+        no_super.size_known = true;
+        CHECK(!supported_value_kind(no_super).has_value());
+        CHECK(value_base_type(no_super) == nullptr);
+
+        TypeInfo bad_precision = make_enum_type(base, {{"A", int_bytes(0, 4, false)}});
+        bad_precision.super->precision = 12;
+        CHECK(!supported_value_kind(bad_precision).has_value());
+
+        TypeInfo bad_offset = make_enum_type(base, {{"A", int_bytes(0, 4, false)}});
+        bad_offset.super->bit_offset = 4;
+        CHECK(!supported_value_kind(bad_offset).has_value());
+
+        TypeInfo bad_width = make_enum_type(base, {{"A", int_bytes(0, 4, false)}});
+        bad_width.super->size = 3;
+        bad_width.super->precision = 24;
+        CHECK(!supported_value_kind(bad_width).has_value());
+
+        TypeInfo bad_sign = make_enum_type(base, {{"A", int_bytes(0, 4, false)}});
+        bad_sign.super->sign = IntSign::Unknown;
+        CHECK(!supported_value_kind(bad_sign).has_value());
+
+        TypeInfo bad_order = make_enum_type(base, {{"A", int_bytes(0, 4, false)}});
+        bad_order.super->order = ByteOrder::Vax;
+        CHECK(!supported_value_kind(bad_order).has_value());
+
+        TypeInfo truncated = make_enum_type(base, {{"A", int_bytes(0, 4, false)}});
+        truncated.super->truncated = true;
+        CHECK(!supported_value_kind(truncated).has_value());
+
+        TypeInfo non_integer = make_enum_type(make_float_type(4), {});
+        CHECK(!supported_value_kind(non_integer).has_value());
+    }
+
+    // Enum member raw value decoding: LE/BE, signed extension and UInt64 precision.
+    {
+        TypeInfo base16 = make_int_type(2, true);
+        EnumMember member;
+        member.name = "NegTwo";
+        member.raw_value = int_bytes(static_cast<uint64_t>(static_cast<int64_t>(-2)), 2, false);
+        CHECK_TEXT(enum_member_value_text(member, base16), "-2");
+        member.raw_value = int_bytes(static_cast<uint64_t>(static_cast<int64_t>(-2)), 2, true);
+        base16.order = ByteOrder::Big;
+        CHECK_TEXT(enum_member_value_text(member, base16), "-2");
+
+        TypeInfo base32 = make_int_type(4, true);
+        base32.order = ByteOrder::Little;
+        member.raw_value = int_bytes(uint64_t{0x80000000}, 4, false);
+        CHECK_TEXT(enum_member_value_text(member, base32), "-2147483648");
+        base32.order = ByteOrder::Big;
+        member.raw_value = int_bytes(uint64_t{0x80000000}, 4, true);
+        CHECK_TEXT(enum_member_value_text(member, base32), "-2147483648");
+
+        TypeInfo base64u = make_int_type(8, false);
+        base64u.order = ByteOrder::Little;
+        member.raw_value = int_bytes(std::numeric_limits<uint64_t>::max(), 8, false);
+        CHECK_TEXT(enum_member_value_text(member, base64u), "18446744073709551615");
+        base64u.order = ByteOrder::Big;
+        member.raw_value = int_bytes(std::numeric_limits<uint64_t>::max(), 8, true);
+        CHECK_TEXT(enum_member_value_text(member, base64u), "18446744073709551615");
+
+        TypeInfo bad = make_int_type(4, true);
+        bad.precision = 12;
+        member.raw_value = {0x2A, 0x00, 0x00, 0x00};
+        CHECK_TEXT(enum_member_value_text(member, bad), "2A 00 00 00");
+    }
+
+    // Type-aware formatting: exact mapping, non-increasing members, undefined values.
+    {
+        TypeInfo base = make_int_type(4, true);
+        TypeInfo type = make_enum_type(
+            base, {{"NinetyNine", int_bytes(99, 4, false)},
+                   {"Seven", int_bytes(7, 4, false)},
+                   {"NegSeven", int_bytes(static_cast<uint64_t>(-7), 4, false)}});
+        DataBuffer data;
+        data.kind = ValueKind::Int64;
+        data.i64 = {99, 7, -7, -1, 123};
+        CHECK_TEXT(format_value(type, data, 0), "NinetyNine (99)");
+        CHECK_TEXT(format_value(type, data, 1), "Seven (7)");
+        CHECK_TEXT(format_value(type, data, 2), "NegSeven (-7)");
+        CHECK_TEXT(format_value(type, data, 3), "未定义 (-1)");
+        CHECK_TEXT(format_value(type, data, 4), "未定义 (123)");
+        CHECK_TEXT(format_value(type, data, 4, true), "未定义 (123)");
+    }
+    {
+        TypeInfo base = make_int_type(8, false);
+        base.order = ByteOrder::Big;
+        const uint64_t max = std::numeric_limits<uint64_t>::max();
+        const uint64_t above53 = (uint64_t{1} << 53) + 1;
+        TypeInfo type = make_enum_type(base, {{"Max", int_bytes(max, 8, true)},
+                                              {"Above53", int_bytes(above53, 8, true)}});
+        DataBuffer data;
+        data.kind = ValueKind::UInt64;
+        data.u64 = {max, above53, max - 2};
+        CHECK_TEXT(format_value(type, data, 0), "Max (18446744073709551615)");
+        CHECK_TEXT(format_value(type, data, 1), "Above53 (9007199254740993)");
+        CHECK_TEXT(format_value(type, data, 2), "未定义 (18446744073709551613)");
+    }
+
+    // Enum content uses the numeric range/table path but is excluded from plots/heatmaps.
+    {
+        TypeInfo base = make_int_type(4, true);
+        TypeInfo enum_type = make_enum_type(base, {{"Normal", int_bytes(0, 4, false)},
+                                                   {"Warning", int_bytes(1, 4, false)}});
+        const DatasetInfo one_d = make_dataset_info(enum_type, make_simple_space({5000}));
+        const auto plan = plan_dataset_content(one_d);
+        CHECK(plan.pre_state == ReadState::Success);
+        CHECK(plan.presentation == ContentPresentation::NumericTable);
+        CHECK(plan.range_kind == RangeViewKind::Page1D);
+        CHECK(supports_range_view(one_d));
+        CHECK(!supports_plot_view(one_d));
+        const auto plot_plan = plan_plot_data(one_d, default_plot_state(one_d));
+        CHECK(plot_plan.state == ReadState::Unsupported);
+        const auto preview = plan_dataset_preview(one_d);
+        CHECK(preview.pre_state == ReadState::Success);
+        CHECK(preview.presentation == ContentPresentation::NumericTable);
+        CHECK(preview.selection_is_partial);
+
+        const DatasetInfo two_d = make_dataset_info(enum_type, make_simple_space({8, 10}));
+        const auto matrix_plan = plan_dataset_content(two_d);
+        CHECK(matrix_plan.pre_state == ReadState::Success);
+        CHECK(matrix_plan.range_kind == RangeViewKind::Matrix2D);
+        CHECK(supports_range_view(two_d));
+        CHECK(!supports_plot_view(two_d));
+        CHECK(!supports_heatmap_view(two_d));
+        const auto range_window =
+            plan_heatmap_window(two_d, default_range_state(two_d));
+        CHECK(range_window.pre_state == ReadState::Unsupported);
+        const auto heatmap_plan =
+            plan_heatmap_data(two_d, default_range_state(two_d));
+        CHECK(heatmap_plan.state == ReadState::Unsupported);
+
+        // Normal integers remain plottable/heatmappable.
+        const DatasetInfo int_one_d =
+            make_dataset_info(make_int_type(4, true), make_simple_space({5000}));
+        CHECK(supports_plot_view(int_one_d));
+        const DatasetInfo int_two_d =
+            make_dataset_info(make_int_type(4, true), make_simple_space({8, 10}));
+        CHECK(supports_heatmap_view(int_two_d));
+    }
+    {
+        AttributeInfo enum_attr;
+        enum_attr.name = "enum_attr";
+        enum_attr.type = make_enum_type(make_int_type(2, true),
+                                        {{"Zero", int_bytes(0, 2, false)},
+                                         {"Neg", int_bytes(static_cast<uint64_t>(-3), 2, false)}});
+        enum_attr.space = make_scalar_space();
+        const auto preview = plan_attribute_content(enum_attr, false);
+        CHECK(preview.pre_state == ReadState::Success);
+        CHECK(preview.presentation == ContentPresentation::Scalar);
+        CHECK(preview.requires_explicit);
+        const auto detail = plan_attribute_content(enum_attr, true);
+        CHECK(detail.pre_state == ReadState::Success);
+        CHECK(detail.presentation == ContentPresentation::Scalar);
+
+        enum_attr.space = make_simple_space({2049});
+        CHECK(plan_attribute_content(enum_attr, false).pre_state == ReadState::NeedsExplicit);
+        CHECK(plan_attribute_content(enum_attr, true).pre_state == ReadState::OverBudget);
+    }
+}
+
+void test_enums_file() {
+    using namespace h5b::core;
+    using namespace h5b::doc;
+    using namespace h5b::viewer;
+    File file = open_sample("enums.h5");
+
+    auto describe_dataset = [&](const std::string &path) -> DatasetInfo {
+        auto desc = file.describe(path);
+        CHECK_MSG(desc.ok(), path + ": " + desc.error());
+        if (!desc.ok() || !desc.value().dataset) return {};
+        return *desc.value().dataset;
+    };
+    auto format_at = [](const TypeInfo &type, const DataRead &read, size_t index) {
+        return format_value(type, read.data, index);
+    };
+    auto find_attr = [](const AttributeList &list, const std::string &name)
+        -> const AttributeInfo * {
+        for (const auto &attr : list.attributes) {
+            if (attr.name == name) return &attr;
+        }
+        return nullptr;
+    };
+
+    // Scalar datasets for every supported base integer width/sign; includes LE/BE,
+    // boundary values, negatives, >2^53 Int64 and large UInt64.
+    {
+        const DataRead r = read_dataset(file, "/scalar_i8", {}, ReadLimits{});
+        CHECK(r.state == ReadState::Success);
+        CHECK(r.data.kind == ValueKind::Int64);
+        if (!r.data.i64.empty()) CHECK_I64(r.data.i64[0], -128);
+        const auto info = describe_dataset("/scalar_i8");
+        CHECK(info.type.type_class == TypeClass::Enum);
+        CHECK(info.type.super && info.type.super->size == 1 &&
+              info.type.super->sign == IntSign::Signed &&
+              info.type.super->order == ByteOrder::Little);
+        CHECK_TEXT(format_at(info.type, r, 0), "Min (-128)");
+    }
+    {
+        const DataRead r = read_dataset(file, "/scalar_u8", {}, ReadLimits{});
+        CHECK(r.state == ReadState::Success);
+        CHECK(r.data.kind == ValueKind::UInt64);
+        if (!r.data.u64.empty()) CHECK_U64(r.data.u64[0], 255);
+        const auto info = describe_dataset("/scalar_u8");
+        CHECK_TEXT(format_at(info.type, r, 0), "Max (255)");
+    }
+    {
+        const DataRead r = read_dataset(file, "/scalar_i16_be", {}, ReadLimits{});
+        CHECK(r.state == ReadState::Success);
+        CHECK(r.data.kind == ValueKind::Int64);
+        if (!r.data.i64.empty()) CHECK_I64(r.data.i64[0], -32768);
+        const auto info = describe_dataset("/scalar_i16_be");
+        CHECK(info.type.super && info.type.super->size == 2 &&
+              info.type.super->order == ByteOrder::Big);
+        CHECK_TEXT(format_at(info.type, r, 0), "Min (-32768)");
+    }
+    {
+        const DataRead r = read_dataset(file, "/scalar_u16", {}, ReadLimits{});
+        CHECK(r.state == ReadState::Success);
+        CHECK(r.data.kind == ValueKind::UInt64);
+        if (!r.data.u64.empty()) CHECK_U64(r.data.u64[0], 65535);
+        const auto info = describe_dataset("/scalar_u16");
+        CHECK_TEXT(format_at(info.type, r, 0), "Max (65535)");
+    }
+    {
+        const DataRead r = read_dataset(file, "/scalar_i32_be", {}, ReadLimits{});
+        CHECK(r.state == ReadState::Success);
+        CHECK(r.data.kind == ValueKind::Int64);
+        if (!r.data.i64.empty()) CHECK_I64(r.data.i64[0], -2147483648LL);
+        const auto info = describe_dataset("/scalar_i32_be");
+        CHECK(info.type.super && info.type.super->size == 4 &&
+              info.type.super->order == ByteOrder::Big &&
+              info.type.super->sign == IntSign::Signed);
+        CHECK_TEXT(format_at(info.type, r, 0), "Min (-2147483648)");
+    }
+    {
+        const DataRead r = read_dataset(file, "/scalar_u32", {}, ReadLimits{});
+        CHECK(r.state == ReadState::Success);
+        CHECK(r.data.kind == ValueKind::UInt64);
+        if (!r.data.u64.empty()) CHECK_U64(r.data.u64[0], 4294967295ULL);
+        const auto info = describe_dataset("/scalar_u32");
+        CHECK_TEXT(format_at(info.type, r, 0), "Max (4294967295)");
+    }
+    {
+        const DataRead r = read_dataset(file, "/scalar_i64", {}, ReadLimits{});
+        CHECK(r.state == ReadState::Success);
+        CHECK(r.data.kind == ValueKind::Int64);
+        if (!r.data.i64.empty()) CHECK_I64(r.data.i64[0], -9007199254740993LL);
+        const auto info = describe_dataset("/scalar_i64");
+        CHECK_TEXT(format_at(info.type, r, 0), "Neg (-9007199254740993)");
+    }
+    {
+        const DataRead r = read_dataset(file, "/scalar_u64_le", {}, ReadLimits{});
+        CHECK(r.state == ReadState::Success);
+        CHECK(r.data.kind == ValueKind::UInt64);
+        if (!r.data.u64.empty()) CHECK_U64(r.data.u64[0], 18446744073709551615ULL);
+        const auto info = describe_dataset("/scalar_u64_le");
+        CHECK(info.type.super && info.type.super->order == ByteOrder::Little &&
+              info.type.super->sign == IntSign::Unsigned);
+        CHECK_TEXT(format_at(info.type, r, 0), "Max (18446744073709551615)");
+    }
+    {
+        const DataRead r = read_dataset(file, "/scalar_u64_be", {}, ReadLimits{});
+        CHECK(r.state == ReadState::Success);
+        CHECK(r.data.kind == ValueKind::UInt64);
+        if (!r.data.u64.empty()) CHECK_U64(r.data.u64[0], 18446744073709551614ULL);
+        const auto info = describe_dataset("/scalar_u64_be");
+        CHECK(info.type.super && info.type.super->order == ByteOrder::Big);
+        CHECK_TEXT(format_at(info.type, r, 0), "Big (18446744073709551614)");
+    }
+    {
+        const DataRead r = read_dataset(file, "/status_scalar_critical", {}, ReadLimits{});
+        CHECK(r.state == ReadState::Success);
+        const auto info = describe_dataset("/status_scalar_critical");
+        CHECK_TEXT(format_at(info.type, r, 0), "Critical (2)");
+        const DataRead u = read_dataset(file, "/status_scalar_undefined", {}, ReadLimits{});
+        CHECK(u.state == ReadState::Success);
+        if (!u.data.i64.empty()) CHECK_I64(u.data.i64[0], 7);
+        CHECK_TEXT(format_at(info.type, u, 0), "未定义 (7)");
+    }
+    {
+        auto desc = file.describe("/named_enum_dataset");
+        CHECK(desc.ok() && desc.value().dataset);
+        const DataRead r = read_dataset(file, "/named_enum_dataset", {}, ReadLimits{});
+        CHECK(r.state == ReadState::Success);
+        CHECK_TEXT(format_at(desc.value().dataset->type, r, 0), "Warning (1)");
+    }
+
+    // Mapping cases: continuous, non-contiguous / non-increasing, negative, undefined.
+    {
+        const auto info = describe_dataset("/status_i32");
+        const DataRead r = read_dataset(file, "/status_i32", full_selection(info.space),
+                                        ReadLimits{});
+        CHECK(r.state == ReadState::Success);
+        CHECK(r.data.kind == ValueKind::Int64);
+        const std::vector<int64_t> expected = {0, 1, 2, 0, 2, 7, -1};
+        CHECK(r.data.i64 == expected);
+        CHECK_TEXT(format_at(info.type, r, 0), "Normal (0)");
+        CHECK_TEXT(format_at(info.type, r, 1), "Warning (1)");
+        CHECK_TEXT(format_at(info.type, r, 2), "Critical (2)");
+        CHECK_TEXT(format_at(info.type, r, 5), "未定义 (7)");
+        CHECK_TEXT(format_at(info.type, r, 6), "未定义 (-1)");
+        const auto plan = plan_dataset_content(info);
+        CHECK(plan.pre_state == ReadState::Success);
+        CHECK(plan.range_kind == RangeViewKind::Page1D);
+        CHECK(!plan.selection_is_partial);
+    }
+    {
+        const auto info = describe_dataset("/unordered_i64");
+        CHECK_U64(info.type.enum_members.size(), 6);
+        CHECK_TEXT(info.type.enum_members[0].name, "NinetyNine");
+        CHECK_TEXT(info.type.enum_members[1].name, "NegHuge");
+        CHECK_TEXT(info.type.enum_members[2].name, "NegSeven");
+        CHECK_TEXT(info.type.enum_members[3].name, "Zero");
+        CHECK_TEXT(info.type.enum_members[4].name, "Fifty");
+        CHECK_TEXT(info.type.enum_members[5].name, "Seven");
+        CHECK_TEXT(enum_member_value_text(info.type.enum_members[1], *info.type.super),
+                   "-9007199254740993");
+        const DataRead r = read_dataset(file, "/unordered_i64", full_selection(info.space),
+                                        ReadLimits{});
+        CHECK(r.state == ReadState::Success);
+        const std::vector<int64_t> expected = {
+            99, -7, 0, 50, 7, 42, -9007199254740993LL, -5000000000LL};
+        CHECK(r.data.i64 == expected);
+        CHECK_TEXT(format_at(info.type, r, 0), "NinetyNine (99)");
+        CHECK_TEXT(format_at(info.type, r, 1), "NegSeven (-7)");
+        CHECK_TEXT(format_at(info.type, r, 2), "Zero (0)");
+        CHECK_TEXT(format_at(info.type, r, 3), "Fifty (50)");
+        CHECK_TEXT(format_at(info.type, r, 4), "Seven (7)");
+        CHECK_TEXT(format_at(info.type, r, 5), "未定义 (42)");
+        CHECK_TEXT(format_at(info.type, r, 6), "NegHuge (-9007199254740993)");
+        CHECK_TEXT(format_at(info.type, r, 7), "未定义 (-5000000000)");
+    }
+    for (const char *path : {"/u64_big_le", "/u64_big_be"}) {
+        const bool big = std::string(path).find("_be") != std::string::npos;
+        const auto info = describe_dataset(path);
+        CHECK(info.type.super && info.type.super->size == 8 &&
+              info.type.super->sign == IntSign::Unsigned);
+        CHECK(info.type.super->order == (big ? ByteOrder::Big : ByteOrder::Little));
+        const DataRead r = read_dataset(file, path, full_selection(info.space), ReadLimits{});
+        CHECK(r.state == ReadState::Success);
+        CHECK(r.data.kind == ValueKind::UInt64);
+        const std::vector<uint64_t> expected = {
+            0ULL,
+            9007199254740993ULL,
+            9223372036854775808ULL,
+            18446744073709551615ULL,
+            18446744073709551614ULL,
+            18446744073709551613ULL,
+            123456789ULL,
+            1ULL};
+        CHECK(r.data.u64 == expected);
+        CHECK_TEXT(format_at(info.type, r, 0), "Zero (0)");
+        CHECK_TEXT(format_at(info.type, r, 1), "Above53 (9007199254740993)");
+        CHECK_TEXT(format_at(info.type, r, 2), "One63 (9223372036854775808)");
+        CHECK_TEXT(format_at(info.type, r, 3), "Max (18446744073709551615)");
+        CHECK_TEXT(format_at(info.type, r, 4), "Big (18446744073709551614)");
+        CHECK_TEXT(format_at(info.type, r, 5), "未定义 (18446744073709551613)");
+        CHECK_TEXT(format_at(info.type, r, 6), "未定义 (123456789)");
+        CHECK_TEXT(format_at(info.type, r, 7), "未定义 (1)");
+        // Member raw bytes follow the file byte order of the base integer.
+        for (const auto &member : info.type.enum_members) {
+            if (member.name == "Above53") {
+                CHECK_U64(member.raw_value.size(), 8);
+                CHECK(static_cast<int>(member.raw_value[0]) == (big ? 0x00 : 0x01));
+                CHECK(static_cast<int>(member.raw_value[7]) == (big ? 0x01 : 0x00));
+            }
+        }
+    }
+    {
+        const auto info = describe_dataset("/be_i64_array");
+        CHECK(info.type.super && info.type.super->order == ByteOrder::Big &&
+              info.type.super->sign == IntSign::Signed);
+        const DataRead r = read_dataset(file, "/be_i64_array", full_selection(info.space),
+                                        ReadLimits{});
+        CHECK(r.state == ReadState::Success);
+        const std::vector<int64_t> expected = {
+            -9007199254740993LL,
+            std::numeric_limits<int64_t>::min(),
+            std::numeric_limits<int64_t>::max(),
+            0,
+            -1234567890123456789LL};
+        CHECK(r.data.i64 == expected);
+        CHECK_TEXT(format_at(info.type, r, 0), "Neg (-9007199254740993)");
+        CHECK_TEXT(format_at(info.type, r, 1), "Min (-9223372036854775808)");
+        CHECK_TEXT(format_at(info.type, r, 2), "Max (9223372036854775807)");
+        CHECK_TEXT(format_at(info.type, r, 3), "Zero (0)");
+        CHECK_TEXT(format_at(info.type, r, 4), "未定义 (-1234567890123456789)");
+    }
+
+    // 1D pagination, local range, byte budget based on base integer size and previews.
+    {
+        const auto info = describe_dataset("/paged_enum_i32");
+        const auto plan = plan_dataset_content(info);
+        CHECK(plan.pre_state == ReadState::Success);
+        CHECK(plan.range_kind == RangeViewKind::Page1D);
+        CHECK(plan.selection.count.size() == 1 && plan.selection.count[0] == 1000);
+        CHECK(plan.selection_is_partial);
+        const DataRead first = read_dataset(file, "/paged_enum_i32",
+                                            plan.selection, plan.limits);
+        CHECK(first.state == ReadState::Success);
+        CHECK_U64(first.data.i64.size(), 1000);
+        CHECK_I64(first.data.i64[0], 0);
+        CHECK_I64(first.data.i64[1], 1);
+        CHECK_I64(first.data.i64[2], 2);
+        CHECK_I64(first.data.i64[3], 5);
+        CHECK_I64(first.data.i64[4], -1);
+        CHECK_TEXT(format_at(info.type, first, 0), "Normal (0)");
+        CHECK_TEXT(format_at(info.type, first, 3), "未定义 (5)");
+        CHECK_TEXT(format_at(info.type, first, 4), "未定义 (-1)");
+
+        ReadLimits byte_limits;
+        byte_limits.max_elements = 10;
+        byte_limits.max_bytes = 40; // 10 elements * 4-byte Int32 base
+        const DataRead exact_bytes = read_dataset(
+            file, "/paged_enum_i32", {{1500}, {10}}, byte_limits);
+        CHECK(exact_bytes.state == ReadState::Success);
+        CHECK_U64(exact_bytes.data.i64.size(), 10);
+        CHECK_I64(exact_bytes.data.i64[0], 0);
+        byte_limits.max_bytes = 39;
+        const DataRead over_bytes = read_dataset(
+            file, "/paged_enum_i32", {{1500}, {10}}, byte_limits);
+        CHECK(over_bytes.state == ReadState::OverBudget);
+        byte_limits.max_bytes = 40;
+        byte_limits.max_elements = 9;
+        const DataRead over_elements = read_dataset(
+            file, "/paged_enum_i32", {{1500}, {10}}, byte_limits);
+        CHECK(over_elements.state == ReadState::OverBudget);
+    }
+
+    // 2D matrix window / display-index mapping.
+    {
+        const auto info = describe_dataset("/matrix_enum_i16");
+        const auto default_plan = plan_dataset_content(info);
+        CHECK(default_plan.pre_state == ReadState::Success);
+        CHECK(default_plan.range_kind == RangeViewKind::Matrix2D);
+        CHECK(!default_plan.selection_is_partial);
+        RangeViewState request = default_range_state(info);
+        request.kind = RangeViewKind::Matrix2D;
+        request.row_start = 2;
+        request.row_count = 3;
+        request.col_start = 3;
+        request.col_count = 4;
+        const auto local_plan = plan_dataset_range(info, request);
+        CHECK(local_plan.pre_state == ReadState::Success);
+        CHECK(local_plan.selection.start.size() == 2 &&
+              local_plan.selection.start[0] == 2 && local_plan.selection.start[1] == 3);
+        CHECK(local_plan.selection.count.size() == 2 &&
+              local_plan.selection.count[0] == 3 && local_plan.selection.count[1] == 4);
+        CHECK(local_plan.selection_is_partial);
+        const DataRead r = read_dataset(file, "/matrix_enum_i16", local_plan.selection,
+                                        local_plan.limits);
+        CHECK(r.state == ReadState::Success);
+        CHECK_U64(r.data.i64.size(), 12);
+        CHECK_I64(r.data.i64[0], 0);
+        CHECK_I64(r.data.i64[1], 10);
+        CHECK_I64(r.data.i64[2], -3);
+        CHECK_I64(r.data.i64[3], 50);
+        CHECK_TEXT(format_at(info.type, r, 0), "Zero (0)");
+        CHECK_TEXT(format_at(info.type, r, 1), "Ten (10)");
+        CHECK_TEXT(format_at(info.type, r, 2), "Neg (-3)");
+        CHECK_TEXT(format_at(info.type, r, 3), "Fifty (50)");
+        const uint64_t display_idx = range_display_index(local_plan, 1, 2);
+        CHECK_U64(display_idx, 6);
+        CHECK_I64(r.data.i64[static_cast<size_t>(display_idx)], 50);
+        CHECK_TEXT(format_at(info.type, r, static_cast<size_t>(display_idx)),
+                   "Fifty (50)");
+    }
+
+    // 3D / 4D slicing and axis/fixed-index changes.
+    {
+        const auto info = describe_dataset("/cube_enum_u8");
+        const auto plan = plan_dataset_content(info);
+        CHECK(plan.pre_state == ReadState::Success);
+        CHECK(plan.range_kind == RangeViewKind::SliceND);
+        CHECK(plan.window.is_slice);
+        CHECK(plan.window.x_axis == 2 && plan.window.y_axis == 1);
+        CHECK(plan.selection.start.size() == 3 &&
+              plan.selection.count.size() == 3 &&
+              plan.selection.count[0] == 1 && plan.selection.count[1] == 4 &&
+              plan.selection.count[2] == 5);
+        const DataRead r = read_dataset(file, "/cube_enum_u8", plan.selection, plan.limits);
+        CHECK(r.state == ReadState::Success);
+        CHECK_U64(r.data.u64.size(), 20);
+        const uint64_t idx = range_display_index(plan, 1, 2);
+        CHECK_U64(idx, 7);
+        CHECK_U64(r.data.u64[static_cast<size_t>(idx)], 200);
+        CHECK_TEXT(format_at(info.type, r, static_cast<size_t>(idx)), "Big (200)");
+
+        RangeViewState state = default_range_state(info);
+        std::string error;
+        CHECK(update_slice_axes(state, info.space, 0, 2, error));
+        CHECK(error.empty());
+        CHECK(state.x_axis == 0 && state.y_axis == 2);
+        CHECK(state.fixed.size() == 3);
+        state.fixed[1] = 2;
+        const auto switched = plan_dataset_range(info, state);
+        CHECK(switched.pre_state == ReadState::Success);
+        CHECK(switched.selection.start.size() == 3 &&
+              switched.selection.start[0] == 0 && switched.selection.start[1] == 2 &&
+              switched.selection.start[2] == 0);
+        CHECK(switched.selection.count.size() == 3 &&
+              switched.selection.count[0] == 3 && switched.selection.count[1] == 1 &&
+              switched.selection.count[2] == 5);
+        const DataRead sr = read_dataset(file, "/cube_enum_u8", switched.selection,
+                                         switched.limits);
+        CHECK(sr.state == ReadState::Success);
+        const uint64_t sidx = range_display_index(switched, 1, 2);
+        CHECK_U64(sidx, 11);
+        CHECK_U64(sr.data.u64[static_cast<size_t>(sidx)], 255);
+        CHECK_TEXT(format_at(info.type, sr, static_cast<size_t>(sidx)), "未定义 (255)");
+    }
+    {
+        const auto info = describe_dataset("/hyper_enum_i32");
+        const auto plan = plan_dataset_content(info);
+        CHECK(plan.pre_state == ReadState::Success);
+        CHECK(plan.range_kind == RangeViewKind::SliceND);
+        CHECK(plan.window.rank == 4 && plan.window.x_axis == 3 &&
+              plan.window.y_axis == 2);
+        CHECK(plan.selection.start.size() == 4 &&
+              plan.selection.count.size() == 4 &&
+              plan.selection.count[0] == 1 && plan.selection.count[1] == 1 &&
+              plan.selection.count[2] == 4 && plan.selection.count[3] == 5);
+        const DataRead r = read_dataset(file, "/hyper_enum_i32", plan.selection,
+                                        plan.limits);
+        CHECK(r.state == ReadState::Success);
+        const uint64_t idx = range_display_index(plan, 1, 2);
+        CHECK_U64(idx, 7);
+        CHECK_I64(r.data.i64[static_cast<size_t>(idx)], 99);
+        CHECK_TEXT(format_at(info.type, r, static_cast<size_t>(idx)), "未定义 (99)");
+    }
+
+    // Group / Group root / Dataset / Named Datatype Enum attributes.
+    auto attrs_root = file.list_attributes("/");
+    CHECK(attrs_root.ok());
+    if (attrs_root.ok()) {
+        CHECK_U64(attrs_root.value().attributes.size(), 3);
+        const AttributeInfo *scalar = find_attr(attrs_root.value(), "group_enum_scalar");
+        const AttributeInfo *array = find_attr(attrs_root.value(), "group_enum_array");
+        const AttributeInfo *large = find_attr(attrs_root.value(), "group_enum_large");
+        CHECK(scalar && array && large);
+        if (scalar) {
+            CHECK(scalar->type.type_class == TypeClass::Enum);
+            CHECK(scalar->type.super && scalar->type.super->sign == IntSign::Signed);
+            const auto plan_preview = plan_attribute_content(*scalar, false);
+            CHECK(plan_preview.pre_state == ReadState::Success);
+            CHECK(plan_preview.presentation == ContentPresentation::Scalar);
+            CHECK(plan_preview.requires_explicit);
+            const auto plan_detail = plan_attribute_content(*scalar, true);
+            CHECK(plan_detail.pre_state == ReadState::Success);
+            CHECK(plan_detail.presentation == ContentPresentation::Scalar);
+            auto r = file.read_attribute("/", "group_enum_scalar", ReadLimits{});
+            CHECK(r.ok() && r.value().state == ReadState::Success);
+            if (r.ok()) {
+                CHECK(r.value().data.kind == ValueKind::Int64);
+                CHECK_TEXT(format_at(scalar->type, r.value(), 0), "Warning (1)");
+            }
+        }
+        if (array) {
+            CHECK(array->type.super && array->type.super->order == ByteOrder::Big);
+            auto r = file.read_attribute("/", "group_enum_array", ReadLimits{});
+            CHECK(r.ok() && r.value().state == ReadState::Success);
+            CHECK(r.ok() && r.value().data.kind == ValueKind::Int64);
+            if (r.ok()) {
+                const std::vector<int64_t> expected = {0, 2, 10, 7, -3};
+                CHECK(r.value().data.i64 == expected);
+                CHECK_TEXT(format_at(array->type, r.value(), 0), "Zero (0)");
+                CHECK_TEXT(format_at(array->type, r.value(), 1), "Critical (2)");
+                CHECK_TEXT(format_at(array->type, r.value(), 2), "Ten (10)");
+                CHECK_TEXT(format_at(array->type, r.value(), 3), "未定义 (7)");
+                CHECK_TEXT(format_at(array->type, r.value(), 4), "Neg (-3)");
+            }
+        }
+        if (large) {
+            const auto preview = plan_attribute_content(*large, false);
+            CHECK(preview.pre_state == ReadState::NeedsExplicit);
+            CHECK(!preview.read_allowed);
+            const auto detail = plan_attribute_content(*large, true);
+            CHECK(detail.pre_state == ReadState::OverBudget);
+            CHECK(!detail.read_allowed);
+            auto r_default = file.read_attribute("/", "group_enum_large", ReadLimits{});
+            CHECK(r_default.ok() && r_default.value().state == ReadState::OverBudget);
+            ReadLimits bytes_limited;
+            bytes_limited.max_elements = 2049;
+            bytes_limited.max_bytes = 2048;
+            auto r_bytes = file.read_attribute("/", "group_enum_large", bytes_limited);
+            CHECK(r_bytes.ok() && r_bytes.value().state == ReadState::OverBudget);
+            ReadLimits ok_limits;
+            ok_limits.max_elements = 2049;
+            ok_limits.max_bytes = 2049;
+            auto r_ok = file.read_attribute("/", "group_enum_large", ok_limits);
+            CHECK(r_ok.ok() && r_ok.value().state == ReadState::Success);
+            if (r_ok.ok()) {
+                CHECK_U64(r_ok.value().data.u64.size(), 2049);
+                CHECK_U64(r_ok.value().data.u64[0], 0);
+                CHECK_U64(r_ok.value().data.u64[1], 1);
+                CHECK_U64(r_ok.value().data.u64[2], 2);
+                CHECK_TEXT(format_at(large->type, r_ok.value(), 2), "未定义 (2)");
+            }
+        }
+    }
+    {
+        auto attrs = file.list_attributes("/group_attrs");
+        CHECK(attrs.ok());
+        if (attrs.ok()) {
+            CHECK_U64(attrs.value().attributes.size(), 3);
+            CHECK(attrs.value().owner_kind == ObjectKind::Group);
+            const AttributeInfo *scalar = find_attr(attrs.value(), "ga_enum_scalar");
+            const AttributeInfo *array = find_attr(attrs.value(), "ga_enum_array");
+            const AttributeInfo *unsupported =
+                find_attr(attrs.value(), "unsupported_enum_attr");
+            CHECK(scalar && array && unsupported);
+            if (scalar) {
+                CHECK(scalar->type.super && scalar->type.super->size == 4 &&
+                      scalar->type.super->sign == IntSign::Unsigned &&
+                      scalar->type.super->order == ByteOrder::Big);
+                auto r = file.read_attribute("/group_attrs", "ga_enum_scalar", ReadLimits{});
+                CHECK(r.ok() && r.value().state == ReadState::Success);
+                if (r.ok()) {
+                    CHECK(r.value().data.kind == ValueKind::UInt64);
+                    CHECK_TEXT(format_at(scalar->type, r.value(), 0), "Max (4294967295)");
+                }
+            }
+            if (array) {
+                auto r = file.read_attribute("/group_attrs", "ga_enum_array", ReadLimits{});
+                CHECK(r.ok() && r.value().state == ReadState::Success);
+                if (r.ok()) {
+                    const std::vector<int64_t> expected = {-9007199254740993LL, 0, 7, -1};
+                    CHECK(r.value().data.i64 == expected);
+                    CHECK_TEXT(format_at(array->type, r.value(), 0),
+                               "Neg (-9007199254740993)");
+                    CHECK_TEXT(format_at(array->type, r.value(), 1), "Zero (0)");
+                    CHECK_TEXT(format_at(array->type, r.value(), 2), "未定义 (7)");
+                    CHECK_TEXT(format_at(array->type, r.value(), 3), "未定义 (-1)");
+                }
+            }
+            if (unsupported) {
+                CHECK(unsupported->type.type_class == TypeClass::Enum);
+                CHECK(unsupported->type.super &&
+                      unsupported->type.super->precision == 12);
+                CHECK_U64(unsupported->type.enum_members.size(), 2);
+                CHECK(!supported_value_kind(unsupported->type).has_value());
+                const auto plan = plan_attribute_content(*unsupported, true);
+                CHECK(plan.pre_state == ReadState::Unsupported);
+                CHECK(plan.presentation == ContentPresentation::Property);
+                auto r = file.read_attribute("/group_attrs", "unsupported_enum_attr",
+                                             ReadLimits{});
+                CHECK(r.ok() && r.value().state == ReadState::Unsupported);
+            }
+        }
+    }
+    {
+        auto attrs = file.list_attributes("/annotated_enum_ds");
+        CHECK(attrs.ok());
+        if (attrs.ok()) {
+            CHECK(attrs.value().owner_kind == ObjectKind::Dataset);
+            const AttributeInfo *scalar = find_attr(attrs.value(), "ds_enum_scalar");
+            const AttributeInfo *array = find_attr(attrs.value(), "ds_enum_array");
+            CHECK(scalar && array);
+            const auto ds_info = describe_dataset("/annotated_enum_ds");
+            const DataRead dsr = read_dataset(file, "/annotated_enum_ds", {}, ReadLimits{});
+            CHECK(dsr.state == ReadState::Success);
+            CHECK_TEXT(format_at(ds_info.type, dsr, 0), "Critical (2)");
+            if (scalar) {
+                auto r = file.read_attribute("/annotated_enum_ds", "ds_enum_scalar",
+                                             ReadLimits{});
+                CHECK(r.ok() && r.value().state == ReadState::Success);
+                if (r.ok()) CHECK_TEXT(format_at(scalar->type, r.value(), 0), "Warning (1)");
+            }
+            if (array) {
+                const auto plan_preview = plan_attribute_content(*array, false);
+                CHECK(plan_preview.pre_state == ReadState::Success);
+                CHECK(plan_preview.presentation == ContentPresentation::NumericTable);
+                auto r = file.read_attribute("/annotated_enum_ds", "ds_enum_array",
+                                             ReadLimits{});
+                CHECK(r.ok() && r.value().state == ReadState::Success);
+                if (r.ok()) {
+                    const std::vector<int64_t> expected = {0, 10, -3, 7};
+                    CHECK(r.value().data.i64 == expected);
+                    CHECK_TEXT(format_at(array->type, r.value(), 0), "Zero (0)");
+                    CHECK_TEXT(format_at(array->type, r.value(), 1), "Ten (10)");
+                    CHECK_TEXT(format_at(array->type, r.value(), 2), "Neg (-3)");
+                    CHECK_TEXT(format_at(array->type, r.value(), 3), "未定义 (7)");
+                }
+            }
+        }
+    }
+    {
+        auto desc = file.describe("/named_enum_i32");
+        CHECK(desc.ok());
+        if (desc.ok()) {
+            CHECK(desc.value().kind == ObjectKind::NamedDatatype);
+            CHECK(desc.value().named_type &&
+                  desc.value().named_type->type_class == TypeClass::Enum);
+        }
+        auto attrs = file.list_attributes("/named_enum_i32");
+        CHECK(attrs.ok());
+        if (attrs.ok()) {
+            CHECK(attrs.value().owner_kind == ObjectKind::NamedDatatype);
+            const AttributeInfo *scalar = find_attr(attrs.value(), "nt_enum_scalar");
+            const AttributeInfo *array = find_attr(attrs.value(), "nt_enum_array");
+            CHECK(scalar && array);
+            if (scalar) {
+                auto r = file.read_attribute("/named_enum_i32", "nt_enum_scalar",
+                                             ReadLimits{});
+                CHECK(r.ok() && r.value().state == ReadState::Success);
+                if (r.ok()) CHECK_TEXT(format_at(scalar->type, r.value(), 0), "Neg (-7)");
+            }
+            if (array) {
+                auto r = file.read_attribute("/named_enum_i32", "nt_enum_array",
+                                             ReadLimits{});
+                CHECK(r.ok() && r.value().state == ReadState::Success);
+                if (r.ok()) {
+                    const std::vector<int64_t> expected = {0, 1, 2, 7};
+                    CHECK(r.value().data.i64 == expected);
+                    CHECK_TEXT(format_at(array->type, r.value(), 0), "Normal (0)");
+                    CHECK_TEXT(format_at(array->type, r.value(), 1), "Warning (1)");
+                    CHECK_TEXT(format_at(array->type, r.value(), 2), "Critical (2)");
+                    CHECK_TEXT(format_at(array->type, r.value(), 3), "未定义 (7)");
+                }
+            }
+        }
+    }
+
+    // Unsupported non-standard integer Enum bases keep metadata but reject content reads.
+    for (const char *path : {"/unsupported_width_enum", "/unsupported_precision_enum",
+                             "/unsupported_offset_enum"}) {
+        const auto info = describe_dataset(path);
+        CHECK(info.type.type_class == TypeClass::Enum);
+        CHECK(info.type.super && info.type.super->type_class == TypeClass::Integer);
+        CHECK(!info.type.enum_members.empty());
+        CHECK(!supported_value_kind(info.type).has_value());
+        const auto plan = plan_dataset_content(info);
+        CHECK(plan.pre_state == ReadState::Unsupported);
+        CHECK(plan.presentation == ContentPresentation::Property);
+        const auto preview = plan_dataset_preview(info);
+        CHECK(preview.pre_state == ReadState::Unsupported);
+        const DataRead r = read_dataset(file, path, {}, ReadLimits{});
+        CHECK(r.state == ReadState::Unsupported);
+        CHECK(!r.message.empty());
+    }
+    {
+        const auto width = describe_dataset("/unsupported_width_enum");
+        CHECK(width.type.super && width.type.super->size == 3 &&
+              width.type.super->precision == 24 &&
+              width.type.enum_members.size() == 2);
+        const auto precision = describe_dataset("/unsupported_precision_enum");
+        CHECK(precision.type.super && precision.type.super->size == 4 &&
+              precision.type.super->precision == 12 &&
+              precision.type.enum_members.size() == 2);
+        const auto offset = describe_dataset("/unsupported_offset_enum");
+        CHECK(offset.type.super && offset.type.super->bit_offset == 4 &&
+              offset.type.super->precision == 8 &&
+              offset.type.enum_members.size() == 1);
+    }
+
+    // Session-level previews / attributes / mode restrictions / copy semantics.
+    {
+        auto opened = FileSession::open(sample_path("enums.h5"));
+        CHECK(opened.ok());
+        if (opened.ok()) {
+            auto session = opened.take();
+            std::string error;
+
+            // Dataset list previews: scalar, undefined, truncated array with copy.
+            auto listing = session->current_listing();
+            CHECK(listing != nullptr);
+            if (listing) {
+                const ObjectEntry *scalar = find_entry(*listing, "status_scalar_critical");
+                const ObjectEntry *undef = find_entry(*listing, "status_scalar_undefined");
+                const ObjectEntry *paged = find_entry(*listing, "paged_enum_i32");
+                CHECK(scalar && undef && paged);
+                if (scalar) {
+                    const ObjectPreview p = session->preview_for_entry(*scalar, true);
+                    CHECK(p.kind == PreviewKind::Scalar);
+                    CHECK_TEXT(p.text, "Critical (2)");
+                    CHECK_TEXT(p.full_value, "Critical (2)");
+                    CHECK(p.has_full_value);
+                    CHECK(!p.truncated);
+                }
+                if (undef) {
+                    const ObjectPreview p = session->preview_for_entry(*undef, true);
+                    CHECK(p.kind == PreviewKind::Scalar);
+                    CHECK_TEXT(p.text, "未定义 (7)");
+                    CHECK(p.has_full_value && p.full_value == p.text);
+                }
+                if (paged) {
+                    const ObjectPreview p = session->preview_for_entry(*paged, true);
+                    CHECK(p.kind == PreviewKind::NumericArray);
+                    CHECK(p.truncated);
+                    CHECK(!p.has_full_value);
+                    CHECK(p.has_value_for_copy);
+                    CHECK(p.text.find("Normal (0)") != std::string::npos);
+                    CHECK(p.text.find("…") != std::string::npos);
+                    CHECK(p.detail.find("仅显示前 8 个元素") != std::string::npos);
+                }
+            }
+
+            // Full-selection array preview preserves full value for copy.
+            {
+                const auto info = describe_dataset("/status_i32");
+                const DataRead r = read_dataset(file, "/status_i32",
+                                                full_selection(info.space), ReadLimits{});
+                const ObjectPreview p = make_value_preview(info.type, info.space, r);
+                CHECK(p.kind == PreviewKind::NumericArray);
+                CHECK(!p.truncated);
+                CHECK(p.has_full_value);
+                CHECK_TEXT(p.full_value,
+                           "Normal (0), Warning (1), Critical (2), Normal (0), "
+                           "Critical (2), 未定义 (7), 未定义 (-1)");
+            }
+
+            // 1D paging via session, including local range and cache behavior.
+            CHECK(session->navigate_to_path("/paged_enum_i32", error));
+            {
+                DatasetViewState &view = *session->dataset_view();
+                CHECK(view.range.kind == RangeViewKind::Page1D);
+                CHECK(view.read_attempted && view.read.state == ReadState::Success);
+                CHECK_U64(view.read.data.i64.size(), 1000);
+                CHECK(view.plan.selection_is_partial);
+                RangeViewState requested = view.range;
+                requested.start = 1500;
+                CHECK(session->set_dataset_range(requested, error));
+                CHECK_U64(view.read.data.i64.size(), 1000);
+                CHECK_I64(view.read.data.i64[0], 0);
+                CHECK_I64(view.read.data.i64[4], -1);
+                requested.start = 2000;
+                CHECK(session->set_dataset_range(requested, error));
+                CHECK_U64(view.read.data.i64.size(), 501);
+                CHECK_I64(view.read.data.i64[500], 0);
+                // Enum table view works, but curve/heatmap modes are rejected.
+                CHECK(!session->set_dataset_view_mode(DatasetViewMode::Curve, error));
+                CHECK(!error.empty());
+                CHECK(!session->set_dataset_view_mode(DatasetViewMode::Heatmap, error));
+                CHECK(view.view_mode == DatasetViewMode::Table);
+            }
+
+            // 2D Enum matrix rejects heatmap/curve view modes.
+            CHECK(session->navigate_to_path("/matrix_enum_i16", error));
+            {
+                DatasetViewState &view = *session->dataset_view();
+                CHECK(!supports_plot_view(*view.info));
+                CHECK(!supports_heatmap_view(*view.info));
+                const auto plot_plan = plan_plot_data(*view.info, view.plot_state);
+                CHECK(plot_plan.state == ReadState::Unsupported);
+                const auto heat_plan = plan_heatmap_data(*view.info, view.range);
+                CHECK(heat_plan.state == ReadState::Unsupported);
+                CHECK(!session->set_dataset_view_mode(DatasetViewMode::Curve, error));
+                CHECK(!session->set_dataset_view_mode(DatasetViewMode::Heatmap, error));
+                CHECK(view.view_mode == DatasetViewMode::Table);
+                // Normal local window still works through the table range view.
+                RangeViewState requested = view.range;
+                requested.row_start = 2;
+                requested.row_count = 3;
+                requested.col_start = 3;
+                requested.col_count = 4;
+                CHECK(session->set_dataset_range(requested, error));
+                CHECK_U64(view.read.data.i64.size(), 12);
+                CHECK_I64(view.read.data.i64[0], 0);
+            }
+
+            // Dataset scalar preview and attributes via session.
+            CHECK(session->navigate_to_path("/annotated_enum_ds", error));
+            {
+                const ObjectPreview p = session->preview_for_location(true);
+                CHECK(p.kind == PreviewKind::Scalar);
+                CHECK_TEXT(p.text, "Critical (2)");
+                CHECK(p.has_full_value);
+                const auto &attrs = session->ensure_attributes("/annotated_enum_ds");
+                CHECK(attrs.loaded && !attrs.failed);
+                const AttributeInfo *scalar = find_attr(attrs.list, "ds_enum_scalar");
+                const AttributeInfo *array = find_attr(attrs.list, "ds_enum_array");
+                CHECK(scalar && array);
+                if (scalar) {
+                    const ObjectPreview ap = session->attribute_preview(
+                        "/annotated_enum_ds", *scalar, true);
+                    CHECK(ap.kind == PreviewKind::Scalar);
+                    CHECK_TEXT(ap.text, "Warning (1)");
+                    CHECK(ap.has_full_value);
+                }
+                if (array) {
+                    const ObjectPreview ap = session->attribute_preview(
+                        "/annotated_enum_ds", *array, true);
+                    CHECK(ap.kind == PreviewKind::NumericArray);
+                    CHECK(ap.has_full_value);
+                    CHECK_TEXT(ap.full_value,
+                               "Zero (0), Ten (10), Neg (-3), 未定义 (7)");
+                }
+            }
+
+            // Group attributes: auto preview, explicit read, budget rejection.
+            CHECK(session->navigate_to_path("/group_attrs", error));
+            {
+                const auto &attrs = session->ensure_attributes("/group_attrs");
+                CHECK(attrs.loaded && !attrs.failed);
+                const AttributeInfo *scalar = find_attr(attrs.list, "ga_enum_scalar");
+                const AttributeInfo *array = find_attr(attrs.list, "ga_enum_array");
+                const AttributeInfo *unsupported =
+                    find_attr(attrs.list, "unsupported_enum_attr");
+                CHECK(scalar && array && unsupported);
+                if (scalar) {
+                    const ObjectPreview ap = session->attribute_preview(
+                        "/group_attrs", *scalar, true);
+                    CHECK(ap.kind == PreviewKind::Scalar);
+                    CHECK_TEXT(ap.text, "Max (4294967295)");
+                    CHECK(ap.has_full_value);
+                    const auto plan = plan_attribute_content(*scalar, true);
+                    CHECK(plan.read_allowed && plan.pre_state == ReadState::Success);
+                    const auto &cached = session->read_attribute_cached(
+                        "/group_attrs", scalar->name, plan.limits);
+                    CHECK(cached.result_ok && cached.read.state == ReadState::Success);
+                    if (cached.result_ok) {
+                        CHECK_TEXT(format_at(scalar->type, cached.read, 0),
+                                   "Max (4294967295)");
+                    }
+                }
+                if (array) {
+                    const ObjectPreview ap = session->attribute_preview(
+                        "/group_attrs", *array, true);
+                    CHECK(ap.kind == PreviewKind::NumericArray);
+                    CHECK(ap.has_full_value);
+                    CHECK(ap.full_value.find("Neg (-9007199254740993)") !=
+                          std::string::npos);
+                    CHECK(ap.full_value.find("未定义 (7)") != std::string::npos);
+                }
+                if (unsupported) {
+                    const ObjectPreview ap = session->attribute_preview(
+                        "/group_attrs", *unsupported, true);
+                    CHECK(ap.kind == PreviewKind::Unsupported);
+                    CHECK(!ap.has_value_for_copy);
+                }
+            }
+            {
+                const auto &root_attrs = session->ensure_attributes("/");
+                CHECK(root_attrs.loaded && !root_attrs.failed);
+                const AttributeInfo *large =
+                    find_attr(root_attrs.list, "group_enum_large");
+                CHECK(large != nullptr);
+                if (large) {
+                    const ObjectPreview ap =
+                        session->attribute_preview("/", *large, true);
+                    CHECK(ap.kind == PreviewKind::NeedsExplicit);
+                    CHECK(!ap.has_value_for_copy);
+                    const auto explicit_plan =
+                        plan_attribute_content(*large, true, false, session->settings());
+                    CHECK(explicit_plan.pre_state == ReadState::OverBudget);
+                    CHECK(!explicit_plan.read_allowed);
+                    const auto &cached = session->read_attribute_cached(
+                        "/", "group_enum_large", explicit_plan.limits);
+                    CHECK(cached.result_ok &&
+                          cached.read.state == ReadState::OverBudget);
+                    // Larger configured explicit budget allows an explicit read.
+                    AppSettings bigger = session->settings();
+                    bigger.resource.attr_preview_elements = 4096;
+                    bigger.resource.attr_preview_bytes = 1u << 20;
+                    bigger.resource.attr_explicit_elements = 4096;
+                    bigger.resource.attr_explicit_bytes = 1u << 20;
+                    session->apply_settings(bigger);
+                    const auto granted =
+                        plan_attribute_content(*large, true, false, session->settings());
+                    CHECK(granted.pre_state == ReadState::Success);
+                    CHECK(granted.read_allowed);
+                    const auto &granted_cached = session->read_attribute_cached(
+                        "/", "group_enum_large", granted.limits);
+                    CHECK(granted_cached.result_ok &&
+                          granted_cached.read.state == ReadState::Success);
+                    if (granted_cached.result_ok) {
+                        CHECK_U64(granted_cached.read.data.u64.size(), 2049);
+                        CHECK_TEXT(format_at(large->type, granted_cached.read, 2),
+                                   "未定义 (2)");
+                    }
+                    session->apply_settings(AppSettings{});
+                }
+            }
+
+            // Named Datatype attributes via session.
+            CHECK(session->navigate_to_path("/named_enum_i32", error));
+            {
+                const auto &attrs = session->ensure_attributes("/named_enum_i32");
+                CHECK(attrs.loaded && !attrs.failed);
+                const AttributeInfo *scalar = find_attr(attrs.list, "nt_enum_scalar");
+                const AttributeInfo *array = find_attr(attrs.list, "nt_enum_array");
+                CHECK(scalar && array);
+                if (scalar) {
+                    const ObjectPreview ap = session->attribute_preview(
+                        "/named_enum_i32", *scalar, true);
+                    CHECK(ap.kind == PreviewKind::Scalar);
+                    CHECK_TEXT(ap.text, "Neg (-7)");
+                    CHECK(ap.has_full_value);
+                }
+                if (array) {
+                    const ObjectPreview ap = session->attribute_preview(
+                        "/named_enum_i32", *array, true);
+                    CHECK(ap.kind == PreviewKind::NumericArray);
+                    CHECK(ap.has_full_value);
+                    CHECK_TEXT(ap.full_value,
+                               "Normal (0), Warning (1), Critical (2), 未定义 (7)");
+                }
+            }
+
+            // Unsupported Enum datasets keep metadata and show Unsupported previews.
+            {
+                auto listing_now = session->current_listing();
+                CHECK(session->navigate_to_path("/", error));
+                listing_now = session->current_listing();
+                CHECK(listing_now != nullptr);
+                if (listing_now) {
+                    const ObjectEntry *entry =
+                        find_entry(*listing_now, "unsupported_precision_enum");
+                    CHECK(entry && entry->dataset);
+                    if (entry) {
+                        const ObjectPreview p = session->preview_for_entry(*entry, true);
+                        CHECK(p.kind == PreviewKind::Unsupported);
+                        CHECK(entry->dataset->type.super &&
+                              entry->dataset->type.super->precision == 12);
+                        CHECK_U64(entry->dataset->type.enum_members.size(), 2);
+                    }
+                }
+            }
+        }
+    }
 }
 
 void test_content_plans() {
@@ -5500,7 +6580,8 @@ int main() {
     std::cout << "HDF5 " << h5b::core::hdf5_version_string() << " core tests\n";
     std::vector<std::pair<std::string, std::string>> snapshots;
     for (const char *name : {"basic.h5", "types.h5", "containers.h5", "ranges.h5",
-                             "plots.h5", "h04_2.h5", "special.h5", "vds_source.h5"}) {
+                             "plots.h5", "h04_2.h5", "enums.h5", "special.h5",
+                             "vds_source.h5"}) {
         const std::string path = sample_path(name);
         snapshots.emplace_back(path, read_whole_file(path));
     }
@@ -5514,7 +6595,9 @@ int main() {
     test_special_file();
     test_session();
     test_session_cycles_and_autopreview();
+    test_enum_model();
     test_content_plans();
+    test_enums_file();
     test_session_cache_retry_after_preview_budget();
     test_range_model();
     test_ranges_file_paging();

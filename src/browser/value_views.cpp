@@ -166,7 +166,8 @@ void draw_text_value(app::App &app, app::TextViewState &state, const std::string
 void draw_scalar_view(app::App &app, const core::TypeInfo &type, const core::SpaceInfo &space,
                       const core::DataRead &read, const ContentViewIds &ids) {
     (void)space;
-    const std::string value = viewer::format_numeric_value(read.data, 0, false);
+    const bool is_enum = type.type_class == core::TypeClass::Enum;
+    const std::string value = viewer::format_value(type, read.data, 0, false);
     ImGui::PushStyleColor(ImGuiCol_ChildBg, ImGui::GetStyleColorVec4(ImGuiCol_FrameBg));
     ImGui::BeginChild("##scalar_card", ImVec2(0.0f, 0.0f),
                       ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY);
@@ -180,11 +181,14 @@ void draw_scalar_view(app::App &app, const core::TypeInfo &type, const core::Spa
     ImGui::PopStyleColor();
 
     ImGui::Spacing();
-    if (copy_button(app, "复制数值", value, "完整精度数值（" + ids.copy_context + "）",
-                    "使用可往返解析的完整精度文本")) {
+    if (copy_button(app, is_enum ? "复制枚举值" : "复制数值", value,
+                    (is_enum ? "完整枚举名称与底层整数值（" : "完整精度数值（") +
+                        ids.copy_context + "）",
+                    is_enum ? "使用“名称 (底层整数值)”或“未定义 (底层整数值)”文本"
+                            : "使用可往返解析的完整精度文本")) {
     }
     ImGui::SameLine();
-    text_muted("完整精度：");
+    text_muted(is_enum ? "枚举值：" : "完整精度：");
     ImGui::SameLine();
     ImGui::TextUnformatted(value.c_str());
     if (value == "NaN" || value == "Inf" || value == "-Inf" || value == "-0") {
@@ -206,20 +210,21 @@ void set_table_selection(app::App &app, const std::string &key, size_t index, si
     (void)index;
 }
 
-std::string numeric_tsv_1d(const core::DataBuffer &data, uint64_t start) {
+std::string numeric_tsv_1d(const core::TypeInfo &type, const core::DataBuffer &data,
+                           uint64_t start) {
     std::string out;
-    out.reserve(data.size() * 16);
+    out.reserve(data.size() * 24);
     for (size_t i = 0; i < data.size(); ++i) {
         out += std::to_string(start + i);
         out += '\t';
-        out += viewer::format_numeric_value(data, i, false);
+        out += viewer::format_value(type, data, i, false);
         out += '\n';
     }
     return out;
 }
 
-std::string numeric_tsv_2d(const core::DataBuffer &data, uint64_t row0, uint64_t col0,
-                           uint64_t rows, uint64_t cols) {
+std::string numeric_tsv_2d(const core::TypeInfo &type, const core::DataBuffer &data, uint64_t row0,
+                           uint64_t col0, uint64_t rows, uint64_t cols) {
     std::string out;
     out += "row\\col";
     for (uint64_t c = 0; c < cols; ++c) {
@@ -232,26 +237,28 @@ std::string numeric_tsv_2d(const core::DataBuffer &data, uint64_t row0, uint64_t
         for (uint64_t c = 0; c < cols; ++c) {
             const size_t idx = static_cast<size_t>(r * cols + c);
             out += '\t';
-            out += viewer::format_numeric_value(data, idx, false);
+            out += viewer::format_value(type, data, idx, false);
         }
         out += '\n';
     }
     return out;
 }
 
-std::string range_tsv_1d(const core::DataBuffer &data, uint64_t start) {
+std::string range_tsv_1d(const core::TypeInfo &type, const core::DataBuffer &data,
+                         uint64_t start) {
     std::string out;
-    out.reserve(data.size() * 16);
+    out.reserve(data.size() * 24);
     for (size_t i = 0; i < data.size(); ++i) {
         out += std::to_string(start + i);
         out += '\t';
-        out += viewer::format_numeric_value(data, i, false);
+        out += viewer::format_value(type, data, i, false);
         out += '\n';
     }
     return out;
 }
 
-std::string range_tsv_2d(const viewer::ContentPlan &plan, const core::DataBuffer &data) {
+std::string range_tsv_2d(const core::TypeInfo &type, const viewer::ContentPlan &plan,
+                         const core::DataBuffer &data) {
     const auto &window = plan.window;
     std::string out;
     out += "row\\col";
@@ -265,7 +272,7 @@ std::string range_tsv_2d(const viewer::ContentPlan &plan, const core::DataBuffer
         for (uint64_t c = 0; c < window.col_count; ++c) {
             const uint64_t idx = viewer::range_display_index(plan, r, c);
             out += '\t';
-            if (idx < data.size()) out += viewer::format_numeric_value(data, idx, false);
+            if (idx < data.size()) out += viewer::format_value(type, data, idx, false);
         }
         out += '\n';
     }
@@ -313,17 +320,18 @@ void draw_range_numeric_table(app::App &app, const viewer::ContentPlan &plan,
     if (!partial) info += "（完整 Dataset）";
     draw_muted_wrapped(info, muted_color());
 
+    const bool is_enum = type.type_class == core::TypeClass::Enum;
     std::string copy_text;
     std::string copy_what;
     const char *button_label = "复制全部内容";
     if (plan.range_kind == viewer::RangeViewKind::Page1D) {
-        copy_text = range_tsv_1d(data, window.row_start);
+        copy_text = range_tsv_1d(type, data, window.row_start);
         copy_what = partial ? "当前页范围的 " + viewer::format_count(window.row_count) +
                                   " 个元素（非完整 Dataset）"
                             : "全部 " + viewer::format_count(window.row_count) + " 个元素";
         button_label = partial ? "复制当前页（部分）" : "复制全部内容";
     } else {
-        copy_text = range_tsv_2d(plan, data);
+        copy_text = range_tsv_2d(type, plan, data);
         copy_what = partial ? "当前矩阵区域（非完整 Dataset）" : "完整矩阵";
         button_label = partial ? "复制当前区域（部分）" : "复制全部内容";
     }
@@ -340,7 +348,8 @@ void draw_range_numeric_table(app::App &app, const viewer::ContentPlan &plan,
                               ImVec2(0.0f, table_height))) {
             ImGui::TableSetupScrollFreeze(0, 1);
             ImGui::TableSetupColumn("索引", ImGuiTableColumnFlags_WidthFixed, 120.0f);
-            ImGui::TableSetupColumn("值", ImGuiTableColumnFlags_WidthStretch);
+            ImGui::TableSetupColumn(is_enum ? "枚举值" : "值",
+                                    ImGuiTableColumnFlags_WidthStretch);
             ImGui::TableHeadersRow();
             ImGuiListClipper clipper;
             clipper.Begin(static_cast<int>(std::min<uint64_t>(window.row_count, data.size())));
@@ -352,7 +361,7 @@ void draw_range_numeric_table(app::App &app, const viewer::ContentPlan &plan,
                     ImGui::TableNextColumn();
                     ImGui::TextUnformatted(std::to_string(logical).c_str());
                     ImGui::TableNextColumn();
-                    const std::string value = viewer::format_numeric_value(data, idx, false);
+                    const std::string value = viewer::format_value(type, data, idx, false);
                     ImGui::PushID(row);
                     ImGui::TextUnformatted(value.c_str());
                     if (ImGui::BeginPopupContextItem("ctx")) {
@@ -401,7 +410,7 @@ void draw_range_numeric_table(app::App &app, const viewer::ContentPlan &plan,
                     const uint64_t idx = viewer::range_display_index(
                         plan, static_cast<uint64_t>(r), c);
                     if (idx >= data.size()) continue;
-                    const std::string value = viewer::format_numeric_value(data, idx, false);
+                    const std::string value = viewer::format_value(type, data, idx, false);
                     const std::string cell_id = "cell_" + std::to_string(r) + "_" +
                                                 std::to_string(c);
                     ImGui::PushID(cell_id.c_str());
@@ -466,18 +475,19 @@ void draw_numeric_table(app::App &app, const viewer::ContentPlan &plan,
     ImGui::TextColored(partial ? warning_color() : muted_color(), "%s", info.c_str());
     ImGui::PopTextWrapPos();
 
+    const bool is_enum = type.type_class == core::TypeClass::Enum;
     std::string copy_text;
     std::string copy_what;
     if (dims.size() == 1) {
         const uint64_t start = read.selection_start.empty() ? 0 : read.selection_start[0];
-        copy_text = numeric_tsv_1d(data, start);
+        copy_text = numeric_tsv_1d(type, data, start);
         copy_what = partial ? "已显示的前 " + viewer::format_count(data.size()) +
                                   " 个元素（非完整数据）"
                             : "全部 " + viewer::format_count(data.size()) + " 个元素";
     } else {
         const uint64_t r0 = read.selection_start.empty() ? 0 : read.selection_start[0];
         const uint64_t c0 = read.selection_start.size() < 2 ? 0 : read.selection_start[1];
-        copy_text = numeric_tsv_2d(data, r0, c0, dims[0], dims[1]);
+        copy_text = numeric_tsv_2d(type, data, r0, c0, dims[0], dims[1]);
         copy_what = partial ? "已显示的矩阵区域（非完整数据）" : "完整矩阵";
     }
     if (copy_button(app, partial ? "复制已显示内容（部分）" : "复制全部内容", copy_text,
@@ -494,7 +504,8 @@ void draw_numeric_table(app::App &app, const viewer::ContentPlan &plan,
                               ImVec2(0.0f, table_height))) {
             ImGui::TableSetupScrollFreeze(0, 1);
             ImGui::TableSetupColumn("索引", ImGuiTableColumnFlags_WidthFixed, 110.0f);
-            ImGui::TableSetupColumn("值", ImGuiTableColumnFlags_WidthStretch);
+            ImGui::TableSetupColumn(is_enum ? "枚举值" : "值",
+                                    ImGuiTableColumnFlags_WidthStretch);
             ImGui::TableHeadersRow();
             ImGuiListClipper clipper;
             clipper.Begin(static_cast<int>(data.size()));
@@ -507,9 +518,10 @@ void draw_numeric_table(app::App &app, const viewer::ContentPlan &plan,
                     ImGui::TextUnformatted(std::to_string(start + idx).c_str());
                     ImGui::TableNextColumn();
                     ImGui::PushID(row);
-                    ImGui::TextUnformatted(viewer::format_numeric_value(data, idx, false).c_str());
+                    ImGui::TextUnformatted(
+                        viewer::format_value(type, data, idx, false).c_str());
                     if (ImGui::BeginPopupContextItem("ctx")) {
-                        const std::string value = viewer::format_numeric_value(data, idx, false);
+                        const std::string value = viewer::format_value(type, data, idx, false);
                         if (ImGui::MenuItem("复制此值")) {
                             app.copy_text(value, "元素 [" + std::to_string(start + idx) + "]");
                         }
@@ -549,7 +561,7 @@ void draw_numeric_table(app::App &app, const viewer::ContentPlan &plan,
                         ImGui::TableNextColumn();
                         const size_t idx = static_cast<size_t>(static_cast<uint64_t>(r) * cols + c);
                         if (idx >= data.size()) continue;
-                        const std::string value = viewer::format_numeric_value(data, idx, false);
+                        const std::string value = viewer::format_value(type, data, idx, false);
                         ImGui::PushID(static_cast<int>(idx));
                         ImGui::TextUnformatted(value.c_str());
                         if (ImGui::BeginPopupContextItem("ctx")) {

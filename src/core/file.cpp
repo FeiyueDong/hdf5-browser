@@ -970,6 +970,16 @@ DataRead read_values(bool is_attribute, hid_t object_id, hid_t type_id, hid_t sp
         return DataRead::failure(ReadState::OverBudget, "读取元素数量超出平台索引范围");
     }
 
+    const bool is_enum = (ti.type_class == TypeClass::Enum);
+    // Enum content is materialized through its standard integer base type,
+    // never through the Enum type's own conversion path. Budgets and buffers
+    // therefore use the base integer width/sign/order.
+    const TypeInfo *base_type = is_enum ? value_base_type(ti) : &ti;
+    if (is_enum && (!base_type || base_type->type_class != TypeClass::Integer)) {
+        return DataRead::failure(ReadState::Unsupported,
+                                 "Enum 基础整数类型无效，无法读取内容");
+    }
+    const size_t element_size = base_type ? base_type->size : ti.size;
     const bool is_string = (vk == ValueKind::String);
     const bool vlen_string = is_string && ti.variable_length;
     if (is_string && vlen_string && is_attribute && !limits.allow_unbounded_vlen) {
@@ -981,7 +991,7 @@ DataRead read_values(bool is_attribute, hid_t object_id, hid_t type_id, hid_t sp
     const size_t n = static_cast<size_t>(element_count);
     if (!vlen_string) {
         uint64_t bytes = 0;
-        if (!checked_mul_u64(element_count, static_cast<uint64_t>(ti.size), bytes)) {
+        if (!checked_mul_u64(element_count, static_cast<uint64_t>(element_size), bytes)) {
             return DataRead::failure(ReadState::OverBudget, "读取数据字节数计算溢出");
         }
         if (limits.max_bytes != 0 && bytes > limits.max_bytes) {
@@ -990,7 +1000,8 @@ DataRead read_values(bool is_attribute, hid_t object_id, hid_t type_id, hid_t sp
                 "读取数据需要 " + std::to_string(bytes) + " 字节，超过上限 " +
                     std::to_string(limits.max_bytes) + " 字节");
         }
-        if (ti.size == 0 || bytes > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+        if (element_size == 0 ||
+            bytes > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
             return DataRead::failure(ReadState::Error, "数据类型大小无效");
         }
     }
@@ -1068,12 +1079,50 @@ DataRead read_values(bool is_attribute, hid_t object_id, hid_t type_id, hid_t sp
         return true;
     };
 
+    // For Enum, prefer the native base type returned by H5Tget_native_type()
+    // (its integer super type) and fall back to the matching H5T_NATIVE_*
+    // type. All temporary HDF5 datatype handles are owned by RAII wrappers.
+    DatatypeHandle enum_native_type;
+    DatatypeHandle enum_native_base;
+    auto integer_mem_type = [&](bool is_signed, size_t width, hid_t fallback) -> hid_t {
+        if (!is_enum) return fallback;
+        clear_hdf5_errors();
+        enum_native_type.reset(H5Tget_native_type(type_id, H5T_DIR_ASCEND));
+        if (!enum_native_type) {
+            (void)take_hdf5_error();
+            return fallback;
+        }
+        const H5T_class_t native_class = H5Tget_class(enum_native_type.get());
+        if (native_class == H5T_ENUM) {
+            clear_hdf5_errors();
+            enum_native_base.reset(H5Tget_super(enum_native_type.get()));
+            if (!enum_native_base) (void)take_hdf5_error();
+        } else if (native_class == H5T_INTEGER) {
+            enum_native_base.reset(H5Tcopy(enum_native_type.get()));
+        } else {
+            enum_native_base.reset();
+        }
+        if (enum_native_base && H5Tget_class(enum_native_base.get()) == H5T_INTEGER &&
+            static_cast<size_t>(H5Tget_size(enum_native_base.get())) == width &&
+            ((is_signed && H5Tget_sign(enum_native_base.get()) == H5T_SGN_2) ||
+             (!is_signed && H5Tget_sign(enum_native_base.get()) == H5T_SGN_NONE))) {
+            return enum_native_base.get();
+        }
+        enum_native_type.reset();
+        enum_native_base.reset();
+        clear_hdf5_errors();
+        return fallback;
+    };
+
+    // Reading Enum data through its native base integer type performs the file
+    // byte-order conversion in HDF5 and copies values not present in the enum
+    // unchanged into the integer buffer (verified by the Enum tests).
     if (vk == ValueKind::Int64) {
         std::string detail;
-        switch (ti.size) {
+        switch (element_size) {
             case 1: {
                 std::vector<int8_t> tmp(n);
-                if (!do_read(H5T_NATIVE_INT8, tmp.data(), detail))
+                if (!do_read(integer_mem_type(true, 1, H5T_NATIVE_INT8), tmp.data(), detail))
                     return DataRead::failure(ReadState::Error,
                                              read_error_with_detail("读取数据失败", detail));
                 out.data.i64.assign(tmp.begin(), tmp.end());
@@ -1081,7 +1130,7 @@ DataRead read_values(bool is_attribute, hid_t object_id, hid_t type_id, hid_t sp
             }
             case 2: {
                 std::vector<int16_t> tmp(n);
-                if (!do_read(H5T_NATIVE_INT16, tmp.data(), detail))
+                if (!do_read(integer_mem_type(true, 2, H5T_NATIVE_INT16), tmp.data(), detail))
                     return DataRead::failure(ReadState::Error,
                                              read_error_with_detail("读取数据失败", detail));
                 out.data.i64.assign(tmp.begin(), tmp.end());
@@ -1089,7 +1138,7 @@ DataRead read_values(bool is_attribute, hid_t object_id, hid_t type_id, hid_t sp
             }
             case 4: {
                 std::vector<int32_t> tmp(n);
-                if (!do_read(H5T_NATIVE_INT32, tmp.data(), detail))
+                if (!do_read(integer_mem_type(true, 4, H5T_NATIVE_INT32), tmp.data(), detail))
                     return DataRead::failure(ReadState::Error,
                                              read_error_with_detail("读取数据失败", detail));
                 out.data.i64.assign(tmp.begin(), tmp.end());
@@ -1097,7 +1146,8 @@ DataRead read_values(bool is_attribute, hid_t object_id, hid_t type_id, hid_t sp
             }
             case 8:
                 out.data.i64.resize(n);
-                if (!do_read(H5T_NATIVE_INT64, out.data.i64.data(), detail))
+                if (!do_read(integer_mem_type(true, 8, H5T_NATIVE_INT64), out.data.i64.data(),
+                             detail))
                     return DataRead::failure(ReadState::Error,
                                              read_error_with_detail("读取数据失败", detail));
                 break;
@@ -1109,10 +1159,10 @@ DataRead read_values(bool is_attribute, hid_t object_id, hid_t type_id, hid_t sp
 
     if (vk == ValueKind::UInt64) {
         std::string detail;
-        switch (ti.size) {
+        switch (element_size) {
             case 1: {
                 std::vector<uint8_t> tmp(n);
-                if (!do_read(H5T_NATIVE_UINT8, tmp.data(), detail))
+                if (!do_read(integer_mem_type(false, 1, H5T_NATIVE_UINT8), tmp.data(), detail))
                     return DataRead::failure(ReadState::Error,
                                              read_error_with_detail("读取数据失败", detail));
                 out.data.u64.assign(tmp.begin(), tmp.end());
@@ -1120,7 +1170,7 @@ DataRead read_values(bool is_attribute, hid_t object_id, hid_t type_id, hid_t sp
             }
             case 2: {
                 std::vector<uint16_t> tmp(n);
-                if (!do_read(H5T_NATIVE_UINT16, tmp.data(), detail))
+                if (!do_read(integer_mem_type(false, 2, H5T_NATIVE_UINT16), tmp.data(), detail))
                     return DataRead::failure(ReadState::Error,
                                              read_error_with_detail("读取数据失败", detail));
                 out.data.u64.assign(tmp.begin(), tmp.end());
@@ -1128,7 +1178,7 @@ DataRead read_values(bool is_attribute, hid_t object_id, hid_t type_id, hid_t sp
             }
             case 4: {
                 std::vector<uint32_t> tmp(n);
-                if (!do_read(H5T_NATIVE_UINT32, tmp.data(), detail))
+                if (!do_read(integer_mem_type(false, 4, H5T_NATIVE_UINT32), tmp.data(), detail))
                     return DataRead::failure(ReadState::Error,
                                              read_error_with_detail("读取数据失败", detail));
                 out.data.u64.assign(tmp.begin(), tmp.end());
@@ -1136,7 +1186,8 @@ DataRead read_values(bool is_attribute, hid_t object_id, hid_t type_id, hid_t sp
             }
             case 8:
                 out.data.u64.resize(n);
-                if (!do_read(H5T_NATIVE_UINT64, out.data.u64.data(), detail))
+                if (!do_read(integer_mem_type(false, 8, H5T_NATIVE_UINT64), out.data.u64.data(),
+                             detail))
                     return DataRead::failure(ReadState::Error,
                                              read_error_with_detail("读取数据失败", detail));
                 break;

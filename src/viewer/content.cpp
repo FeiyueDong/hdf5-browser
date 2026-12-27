@@ -319,6 +319,8 @@ ContentPlan plan_attribute_content(const core::AttributeInfo &info, bool explici
         return failure_plan(ContentPresentation::Property, ReadState::Unsupported,
                             "暂不支持读取该属性类型的内容（仅展示描述）。");
     }
+    const core::TypeInfo *base_type = core::value_base_type(type);
+    const size_t element_size = base_type ? base_type->size : type.size;
     if (space.space_class == SpaceClass::Unknown)
         return failure_plan(ContentPresentation::Property, ReadState::Error,
                             "属性数据空间信息无效。");
@@ -378,7 +380,7 @@ ContentPlan plan_attribute_content(const core::AttributeInfo &info, bool explici
     }
 
     uint64_t bytes = 0;
-    if (!multiply_u64(elements, type.size, bytes)) {
+    if (!multiply_u64(elements, element_size, bytes)) {
         return failure_plan(ContentPresentation::Property, ReadState::OverBudget,
                             "属性字节数计算溢出。");
     }
@@ -501,8 +503,8 @@ ObjectPreview make_value_preview(const core::TypeInfo &type, const core::SpaceIn
 
     if (read.scalar_space) {
         if (!is_string) {
-            const std::string full = format_numeric_value(data, 0, false);
-            const std::string compact = format_numeric_value(data, 0, true);
+            const std::string full = format_value(type, data, 0, false);
+            const std::string compact = format_value(type, data, 0, true);
             preview.kind = PreviewKind::Scalar;
             preview.text = compact.empty() ? full : compact;
             preview.full_value = full;
@@ -540,8 +542,8 @@ ObjectPreview make_value_preview(const core::TypeInfo &type, const core::SpaceIn
                 compact_text += ", ";
                 full_text += ", ";
             }
-            compact_text += format_numeric_value(data, i, true);
-            full_text += format_numeric_value(data, i, false);
+            compact_text += format_value(type, data, i, true);
+            full_text += format_value(type, data, i, false);
         }
         preview.kind = PreviewKind::NumericArray;
         if (!full_selection) compact_text += " …";

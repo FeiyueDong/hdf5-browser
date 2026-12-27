@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <optional>
 
 namespace h5b::viewer {
 namespace {
@@ -321,42 +322,125 @@ std::string format_count(uint64_t value) {
     return out;
 }
 
-std::string enum_member_value_text(const core::EnumMember &member, const core::TypeInfo &base_type) {
-    const size_t size = base_type.size_known ? base_type.size : member.raw_value.size();
-    if (size == 0 || size > 8 || member.raw_value.size() < size) {
-        // Fall back to hex bytes.
-        std::string hex;
-        char buffer[8];
-        for (uint8_t byte : member.raw_value) {
-            std::snprintf(buffer, sizeof(buffer), "%02X ", byte);
-            hex += buffer;
-        }
-        if (!hex.empty()) hex.pop_back();
-        return hex;
+namespace {
+
+bool enum_base_is_standard(const core::TypeInfo &base_type) {
+    if (base_type.type_class != core::TypeClass::Integer) return false;
+    if (!base_type.size_known || base_type.bit_offset != 0) return false;
+    if (base_type.size != 1 && base_type.size != 2 && base_type.size != 4 &&
+        base_type.size != 8) {
+        return false;
     }
+    if (base_type.precision != base_type.size * 8) return false;
+    if (base_type.order != core::ByteOrder::Little &&
+        base_type.order != core::ByteOrder::Big) {
+        return false;
+    }
+    return base_type.sign == core::IntSign::Signed || base_type.sign == core::IntSign::Unsigned;
+}
+
+std::optional<uint64_t> decode_enum_member_bits(const core::EnumMember &member,
+                                                const core::TypeInfo &base_type) {
+    if (!enum_base_is_standard(base_type)) return std::nullopt;
+    const size_t size = base_type.size;
+    if (member.raw_value.size() < size) return std::nullopt;
     uint64_t raw = 0;
     if (base_type.order == core::ByteOrder::Big) {
         for (size_t i = 0; i < size; ++i) {
-            raw = (raw << 8) | member.raw_value[i];
+            raw = (raw << 8) | static_cast<uint64_t>(member.raw_value[i]);
         }
     } else {
         for (size_t i = 0; i < size; ++i) {
-            raw |= static_cast<uint64_t>(member.raw_value[size - 1 - i]) << (8 * i);
+            raw |= static_cast<uint64_t>(member.raw_value[i]) << (8 * i);
         }
     }
-    if (base_type.sign == core::IntSign::Unsigned) {
-        return format_uint64(raw);
-    }
-    // Sign extend from `size` bytes.
+    return raw;
+}
+
+std::optional<uint64_t> decode_enum_member_u64(const core::EnumMember &member,
+                                               const core::TypeInfo &base_type) {
+    if (base_type.sign != core::IntSign::Unsigned) return std::nullopt;
+    return decode_enum_member_bits(member, base_type);
+}
+
+std::optional<int64_t> decode_enum_member_i64(const core::EnumMember &member,
+                                              const core::TypeInfo &base_type) {
+    if (base_type.sign != core::IntSign::Signed) return std::nullopt;
+    const auto bits = decode_enum_member_bits(member, base_type);
+    if (!bits) return std::nullopt;
+    uint64_t raw = *bits;
+    const size_t size = base_type.size;
     if (size < 8) {
         const uint64_t sign_bit = uint64_t{1} << (size * 8 - 1);
-        if (raw & sign_bit) {
-            raw |= ~((uint64_t{1} << (size * 8)) - 1);
-        }
+        if (raw & sign_bit) raw |= ~((uint64_t{1} << (size * 8)) - 1);
     }
     int64_t signed_value = 0;
     std::memcpy(&signed_value, &raw, sizeof(raw));
-    return format_int64(signed_value);
+    return signed_value;
+}
+
+std::string format_enum_i64(const core::TypeInfo &type, int64_t value) {
+    if (type.super) {
+        for (const auto &member : type.enum_members) {
+            const auto member_value = decode_enum_member_i64(member, *type.super);
+            if (member_value && *member_value == value) {
+                return member.name + " (" + format_int64(value) + ")";
+            }
+        }
+    }
+    return "未定义 (" + format_int64(value) + ")";
+}
+
+std::string format_enum_u64(const core::TypeInfo &type, uint64_t value) {
+    if (type.super) {
+        for (const auto &member : type.enum_members) {
+            const auto member_value = decode_enum_member_u64(member, *type.super);
+            if (member_value && *member_value == value) {
+                return member.name + " (" + format_uint64(value) + ")";
+            }
+        }
+    }
+    return "未定义 (" + format_uint64(value) + ")";
+}
+
+} // namespace
+
+std::string enum_member_value_text(const core::EnumMember &member, const core::TypeInfo &base_type) {
+    if (enum_base_is_standard(base_type)) {
+        if (base_type.sign == core::IntSign::Unsigned) {
+            if (const auto value = decode_enum_member_u64(member, base_type)) {
+                return format_uint64(*value);
+            }
+        } else if (const auto value = decode_enum_member_i64(member, base_type)) {
+            return format_int64(*value);
+        }
+    }
+    // Fall back to hex bytes for unsupported/non-standard layouts.
+    std::string hex;
+    char buffer[8];
+    for (uint8_t byte : member.raw_value) {
+        std::snprintf(buffer, sizeof(buffer), "%02X ", byte);
+        hex += buffer;
+    }
+    if (!hex.empty()) hex.pop_back();
+    return hex;
+}
+
+std::string format_value(const core::TypeInfo &type, const core::DataBuffer &buffer, size_t index,
+                         bool compact) {
+    if (type.type_class == core::TypeClass::Enum && type.super) {
+        if (buffer.kind == core::ValueKind::Int64 && type.super->sign == core::IntSign::Signed) {
+            if (index < buffer.i64.size()) return format_enum_i64(type, buffer.i64[index]);
+            return {};
+        }
+        if (buffer.kind == core::ValueKind::UInt64 &&
+            type.super->sign == core::IntSign::Unsigned) {
+            if (index < buffer.u64.size()) return format_enum_u64(type, buffer.u64[index]);
+            return {};
+        }
+        return {};
+    }
+    return format_numeric_value(buffer, index, compact);
 }
 
 } // namespace h5b::viewer

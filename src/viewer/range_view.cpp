@@ -89,7 +89,8 @@ bool supports_range_view(const core::DatasetInfo &info) {
     const SpaceInfo &space = info.space;
     if (space.space_class != SpaceClass::Simple || space.count_overflow) return false;
     if (space.element_count == 0 || space.rank < 1) return false;
-    if (!info.type.size_known || info.type.size == 0) return false;
+    const TypeInfo *base_type = core::value_base_type(info.type);
+    if (!base_type || !base_type->size_known || base_type->size == 0) return false;
     return true;
 }
 
@@ -158,7 +159,10 @@ ContentPlan plan_dataset_range_impl(const core::DatasetInfo &info,
     if (space.space_class != SpaceClass::Simple || space.rank < 1) {
         return failure_plan(ReadState::Unsupported, "该数据空间不支持范围浏览。");
     }
-    if (!type.size_known || type.size == 0) {
+    const TypeInfo *base_type = core::value_base_type(type);
+    const size_t element_size = base_type ? base_type->size : type.size;
+    const bool element_size_known = base_type ? base_type->size_known : type.size_known;
+    if (!element_size_known || element_size == 0) {
         return failure_plan(ReadState::Error, "数据类型元素大小无效。");
     }
 
@@ -184,7 +188,7 @@ ContentPlan plan_dataset_range_impl(const core::DatasetInfo &info,
     auto check_budget = [&](uint64_t elements, uint64_t cols, uint64_t &bytes,
                             std::string &reason) -> bool {
         bool overflow = false;
-        bytes = count_value(elements, static_cast<uint64_t>(type.size), overflow);
+        bytes = count_value(elements, static_cast<uint64_t>(element_size), overflow);
         if (overflow) {
             reason = "读取字节数计算溢出。";
             return false;
@@ -419,6 +423,10 @@ ContentPlan plan_dataset_range(const core::DatasetInfo &info, const RangeViewSta
 
 ContentPlan plan_heatmap_window(const core::DatasetInfo &info, const RangeViewState &state,
                                 const AppSettings &settings) {
+    if (info.type.type_class == core::TypeClass::Enum) {
+        return failure_plan(ReadState::Unsupported,
+                            "Enum 枚举数据为离散类别，暂不支持热图视图。");
+    }
     return plan_dataset_range_impl(info, state, settings, false);
 }
 

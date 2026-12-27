@@ -31,6 +31,13 @@ std::string format_float64_compact(double value, int significant_digits = 6);
 // an empty string (use decode_string on the raw element instead).
 std::string format_numeric_value(const core::DataBuffer &buffer, size_t index, bool compact = false);
 
+// Type-aware formatting for one materialized value. Integer/Float delegate to
+// format_numeric_value; Enum matches the underlying integer (exactly, without
+// double conversion) against the member table and returns "Name (value)" or
+// "未定义 (value)". String buffers return an empty string (use decode_string).
+std::string format_value(const core::TypeInfo &type, const core::DataBuffer &buffer, size_t index,
+                         bool compact = false);
+
 // Compact human-readable byte count, e.g. "16.6 KiB".
 std::string format_byte_size(uint64_t bytes);
 // Digits with thousands separators, e.g. "1,234,567".

@@ -471,13 +471,10 @@ def write_large(outdir: Path) -> None:
     print("wrote", path)
 
 
-def generate_special(samples_dir: Path) -> None:
+def compile_c_sample_generator(src: Path, exe: Path) -> bool:
     cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
     if not cc:
-        print("warning: no C compiler found; keeping existing special.h5 if present", file=sys.stderr)
-        return
-    exe = samples_dir / "gen_special_samples"
-    src = ROOT / "scripts" / "gen_special_samples.c"
+        return False
     cmd = [cc, "-std=c11", "-O2", str(src), "-o", str(exe)]
     # Try pkg-config flags first, then plain -lhdf5.
     try:
@@ -490,7 +487,27 @@ def generate_special(samples_dir: Path) -> None:
         subprocess.check_call(cmd + flags)
     except subprocess.CalledProcessError:
         subprocess.check_call(cmd + ["-lhdf5"])
+    return True
+
+
+def generate_special(samples_dir: Path) -> None:
+    exe = samples_dir / "gen_special_samples"
+    src = ROOT / "scripts" / "gen_special_samples.c"
+    if not compile_c_sample_generator(src, exe):
+        print("warning: no C compiler found; keeping existing special.h5 if present", file=sys.stderr)
+        return
     target = samples_dir / "special.h5"
+    subprocess.check_call([str(exe), str(target)])
+    exe.unlink(missing_ok=True)
+
+
+def generate_enum_samples(samples_dir: Path) -> None:
+    exe = samples_dir / "gen_enum_samples"
+    src = ROOT / "scripts" / "gen_enum_samples.c"
+    if not compile_c_sample_generator(src, exe):
+        print("warning: no C compiler found; keeping existing enums.h5 if present", file=sys.stderr)
+        return
+    target = samples_dir / "enums.h5"
     subprocess.check_call([str(exe), str(target)])
     exe.unlink(missing_ok=True)
 
@@ -509,6 +526,7 @@ def main() -> int:
     write_plots(samples_dir / "plots.h5")
     write_h04_2(samples_dir / "h04_2.h5")
     generate_special(samples_dir)
+    generate_enum_samples(samples_dir)
     if args.large:
         write_large(ROOT / "tests" / "samples-large")
         write_plots_large(ROOT / "tests" / "samples-large")

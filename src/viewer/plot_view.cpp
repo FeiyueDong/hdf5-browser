@@ -142,6 +142,7 @@ PlotPlan plan_error(ReadState state, std::string message) {
 
 bool supports_plot_view(const core::DatasetInfo &info) {
     if (info.content_read_blocked) return false;
+    if (info.type.type_class == core::TypeClass::Enum) return false;
     const auto kind = core::supported_value_kind(info.type);
     if (!kind || !is_numeric_value_kind(*kind)) return false;
     const auto &space = info.space;
@@ -265,6 +266,10 @@ PlotPlan plan_plot_data(const core::DatasetInfo &info, const PlotViewState &stat
         return plan_error(ReadState::Blocked,
                           info.content_block_reason.empty() ? "按访问策略仅展示元数据"
                                                             : info.content_block_reason);
+    }
+    if (info.type.type_class == core::TypeClass::Enum) {
+        return plan_error(ReadState::Unsupported,
+                          "Enum 枚举数据为离散类别，暂不支持曲线视图。");
     }
     const auto value_kind = core::supported_value_kind(info.type);
     if (!value_kind || !is_numeric_value_kind(*value_kind)) {

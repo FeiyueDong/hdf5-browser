@@ -249,9 +249,26 @@ std::optional<ValueKind> supported_value_kind(const TypeInfo &type) {
             if (type.str_pad == StringPad::Unknown) return std::nullopt;
             return ValueKind::String;
         }
+        case TypeClass::Enum: {
+            if (!type.super || type.super->truncated) return std::nullopt;
+            if (type.super->type_class != TypeClass::Integer) return std::nullopt;
+            const auto base_kind = supported_value_kind(*type.super);
+            if (!base_kind ||
+                (*base_kind != ValueKind::Int64 && *base_kind != ValueKind::UInt64)) {
+                return std::nullopt;
+            }
+            return base_kind;
+        }
         default:
             return std::nullopt;
     }
+}
+
+const TypeInfo *value_base_type(const TypeInfo &type) {
+    if (type.type_class == TypeClass::Enum) {
+        return type.super ? type.super.get() : nullptr;
+    }
+    return &type;
 }
 
 bool type_is_variable_size(const TypeInfo &type) {

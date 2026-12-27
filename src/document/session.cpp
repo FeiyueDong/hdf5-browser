@@ -1333,9 +1333,12 @@ viewer::ObjectPreview FileSession::compute_dataset_preview(
 
     const auto value_kind = core::supported_value_kind(info->type);
     const bool vlen = value_kind && is_variable_length_string(info->type, *value_kind);
+    const core::TypeInfo *base_type = core::value_base_type(info->type);
     uint64_t estimate = 1;
     if (!vlen) {
-        estimate = plan.expected_elements * (info->type.size_known ? info->type.size : 8);
+        const size_t size = base_type ? (base_type->size_known ? base_type->size : 8)
+                                      : (info->type.size_known ? info->type.size : 8);
+        estimate = plan.expected_elements * size;
     } else {
         estimate = plan.expected_elements * 1024;
     }
@@ -1527,7 +1530,11 @@ viewer::ObjectPreview FileSession::attribute_preview(const std::string &object_p
         return preview;
     }
 
-    uint64_t estimate = plan.expected_elements * (attr.type.size_known ? attr.type.size : 8);
+    const core::TypeInfo *base_type = core::value_base_type(attr.type);
+    const size_t element_size =
+        base_type ? (base_type->size_known ? base_type->size : 8)
+                  : (attr.type.size_known ? attr.type.size : 8);
+    uint64_t estimate = plan.expected_elements * element_size;
     if (!on_demand && !can_spend_auto_attribute_bytes(estimate)) {
         return make_pending_preview();
     }
