@@ -127,7 +127,7 @@ bool apply_plot_draft(app::App &app, doc::FileSession &session, doc::DatasetView
     if (!requested.range.full) {
         uint64_t start = 0;
         uint64_t count = 0;
-        if (!parse_decimal_field(app.plot_draft.start, "横坐标起始索引", start, error) ||
+        if (!parse_decimal_field(app.plot_draft.start, "起始索引", start, error) ||
             !parse_decimal_field(app.plot_draft.count, "横坐标数据点数", count, error)) {
             app.plot_draft.error = error;
             return false;
@@ -138,7 +138,7 @@ bool apply_plot_draft(app::App &app, doc::FileSession &session, doc::DatasetView
     if (requested.rank >= 2) {
         uint64_t series_start = 0;
         uint64_t series_count = 0;
-        if (!parse_decimal_field(app.plot_draft.series_start, "曲线起始索引", series_start,
+        if (!parse_decimal_field(app.plot_draft.series_start, "起始曲线", series_start,
                                  error) ||
             !parse_decimal_field(app.plot_draft.series_count, "曲线数量", series_count,
                                  error)) {
@@ -182,7 +182,7 @@ void draw_axis_controls(app::App &app, doc::FileSession &session, doc::DatasetVi
     if (rank == 2) {
         const bool row =
             viewer::plot_direction_for(view.plot_state, 2) == PlotDirection::ByRow;
-        if (ImGui::RadioButton("按行绘制（每行一条曲线，横坐标=列索引）##plot_by_row", row)) {
+        if (ImGui::RadioButton("按行绘制##plot_by_row", row)) {
             if (!row) {
                 PlotViewState requested = view.plot_state;
                 requested.rank = 2;
@@ -196,7 +196,7 @@ void draw_axis_controls(app::App &app, doc::FileSession &session, doc::DatasetVi
             }
         }
         ImGui::SameLine();
-        if (ImGui::RadioButton("按列绘制（每列一条曲线，横坐标=行索引）##plot_by_col", !row)) {
+        if (ImGui::RadioButton("按列绘制##plot_by_col", !row)) {
             if (row) {
                 PlotViewState requested = view.plot_state;
                 requested.rank = 2;
@@ -307,18 +307,12 @@ void draw_curve_controls(app::App &app, doc::FileSession &session,
     if (ImGui::BeginChild("##curve_controls", ImVec2(0.0f, 0.0f),
                           ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
         bool commit_requested = false;
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextColored(accent_color(), "曲线浏览");
-        ImGui::SameLine();
-        text_muted("原始 Shape：" + core::format_shape_text(info.space) + " · " +
-                   viewer::type_name_short(info.type) + " · 横坐标使用原始 Dataset 逻辑索引");
-
         if (info.space.rank >= 2) {
             draw_axis_controls(app, session, view, commit_requested);
         }
 
         const bool is_full = view.plot_state.range.full;
-        if (ImGui::RadioButton("横坐标完整范围##plot_range_full", is_full)) {
+        if (ImGui::RadioButton("全部点##plot_range_full", is_full)) {
             if (!is_full) {
                 PlotViewState requested = view.plot_state;
                 requested.range = viewer::PlotRangeRequest{};
@@ -330,7 +324,7 @@ void draw_curve_controls(app::App &app, doc::FileSession &session,
                             "默认不强制降采样。");
         }
         ImGui::SameLine();
-        if (ImGui::RadioButton("横坐标局部范围##plot_range_local", !is_full)) {
+        if (ImGui::RadioButton("自选范围##plot_range_local", !is_full)) {
             if (is_full) {
                 PlotViewState requested = view.plot_state;
                 requested.range.full = false;
@@ -342,43 +336,41 @@ void draw_curve_controls(app::App &app, doc::FileSession &session,
             }
         }
         ImGui::SameLine();
-        text_muted("横坐标轴共 " + viewer::format_count(x_total) + " 个位置");
+        text_muted("共 " + viewer::format_count(x_total) + " 个点");
 
-        ImGui::BeginDisabled(is_full);
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextUnformatted("横坐标起始索引");
-        ImGui::SameLine();
-        ImGui::PushID("plot_range_start");
-        ImGui::SetNextItemWidth(100.0f);
-        if (ImGui::InputText("##plot_start_input", app.plot_draft.start.data(),
-                             app.plot_draft.start.size(),
-                             ImGuiInputTextFlags_EnterReturnsTrue |
-                                 ImGuiInputTextFlags_AutoSelectAll)) {
-            commit_requested = true;
-        }
-        ImGui::PopID();
-        ImGui::SameLine();
-        ImGui::TextUnformatted("数据点数");
-        ImGui::SameLine();
-        ImGui::PushID("plot_range_count");
-        ImGui::SetNextItemWidth(100.0f);
-        if (ImGui::InputText("##plot_count_input", app.plot_draft.count.data(),
-                             app.plot_draft.count.size(),
-                             ImGuiInputTextFlags_EnterReturnsTrue |
-                                 ImGuiInputTextFlags_AutoSelectAll)) {
-            commit_requested = true;
-        }
-        ImGui::PopID();
-        ImGui::EndDisabled();
-        if (info.space.rank == 1) {
-            ImGui::SameLine();
-            if (ImGui::Button("应用范围##plot_apply_range")) commit_requested = true;
-            if (ImGui::IsItemHovered()) {
-                wrapped_tooltip("按当前输入应用横坐标范围；按 Enter 或点击后生效。");
-            }
-        } else {
+        if (!is_full) {
             ImGui::AlignTextToFramePadding();
-            ImGui::TextUnformatted("曲线起始索引");
+            ImGui::TextUnformatted("起始索引");
+            ImGui::SameLine();
+            ImGui::PushID("plot_range_start");
+            ImGui::SetNextItemWidth(100.0f);
+            if (ImGui::InputText("##plot_start_input", app.plot_draft.start.data(),
+                                 app.plot_draft.start.size(),
+                                 ImGuiInputTextFlags_EnterReturnsTrue |
+                                     ImGuiInputTextFlags_AutoSelectAll)) {
+                commit_requested = true;
+            }
+            ImGui::PopID();
+            ImGui::SameLine();
+            ImGui::TextUnformatted("数据点数");
+            ImGui::SameLine();
+            ImGui::PushID("plot_range_count");
+            ImGui::SetNextItemWidth(100.0f);
+            if (ImGui::InputText("##plot_count_input", app.plot_draft.count.data(),
+                                 app.plot_draft.count.size(),
+                                 ImGuiInputTextFlags_EnterReturnsTrue |
+                                     ImGuiInputTextFlags_AutoSelectAll)) {
+                commit_requested = true;
+            }
+            ImGui::PopID();
+            if (info.space.rank == 1) {
+                ImGui::SameLine();
+                if (ImGui::Button("应用##plot_apply_range")) commit_requested = true;
+            }
+        }
+        if (info.space.rank >= 2) {
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted("起始曲线");
             ImGui::SameLine();
             ImGui::PushID("plot_series_start");
             ImGui::SetNextItemWidth(90.0f);
@@ -402,16 +394,15 @@ void draw_curve_controls(app::App &app, doc::FileSession &session,
             }
             ImGui::PopID();
             ImGui::SameLine();
-            text_muted("可选范围 [0, " + viewer::format_count(series_total) + ")");
-            ImGui::SameLine();
-            if (ImGui::Button("应用范围 / 曲线##plot_apply_range")) commit_requested = true;
+            wrapped_tooltip("可选曲线索引范围 [0, " + viewer::format_count(series_total) + ")");
+            if (ImGui::Button("应用##plot_apply_range")) commit_requested = true;
             if (ImGui::IsItemHovered()) {
                 wrapped_tooltip("按当前输入应用横坐标范围、曲线范围与固定索引；按 Enter 或点击后生效。");
             }
         }
 
         bool minmax = view.plot_state.options.minmax_enabled;
-        if (ImGui::Checkbox("Min-Max Envelope 降采样##plot_minmax", &minmax)) {
+        if (ImGui::Checkbox("保留峰值降采样##plot_minmax", &minmax)) {
             PlotViewState requested = view.plot_state;
             requested.options.minmax_enabled = minmax;
             apply_plot_state(app, session, view, requested);
@@ -420,18 +411,8 @@ void draw_curve_controls(app::App &app, doc::FileSession &session,
             wrapped_tooltip("默认关闭，直接提交原始数据。开启后每条曲线独立按桶保留最小/最大极值"
                             "及原始索引；多曲线共享总目标点数预算，仅作用于绘图数据。");
         }
-        const auto &ps = session.settings().plot;
-        const auto &res = session.settings().resource;
-        ImGui::SameLine();
-        text_muted("原始上限 " + limit_text(ps.max_raw_points) + " 点/曲线 · Min-Max 总目标 " +
-                   limit_text(ps.minmax_target_points) + " 点 · 曲线数量上限 " +
-                   limit_text(ps.max_curves));
-        draw_wrapped_text("读取预算：单块最多 " + limit_text(res.max_read_elements) + " 元素 / " +
-                              (res.max_read_bytes == 0
-                                   ? std::string("不限")
-                                   : viewer::format_byte_size(res.max_read_bytes)) +
-                              "；绘图预算与读取预算分离，可在“视图 → 设置…”中统一调整。",
-                          muted_color());
+        help_marker("每条曲线独立保留极值，总目标点数 " +
+                    limit_text(session.settings().plot.minmax_target_points) + "。可在视图菜单中调整。");
 
         if (commit_requested) {
             (void)apply_plot_draft(app, session, view);
@@ -470,66 +451,34 @@ std::string curve_axis_summary(const viewer::PlotData &data) {
     return text;
 }
 
-void draw_plot_summary(app::App &app, const doc::FileSession &session,
-                       const doc::DatasetViewState &view, const viewer::PlotData &data) {
-    (void)app;
-    const uint64_t x_total = plot_x_total(*view.info, view.plot_state);
-    const uint64_t end = data.source_start + data.source_count;
-    std::string mode = data.minmax ? "Min-Max Envelope 降采样（每桶最小/最大极值）"
-                                   : "原始数据直接绘制（未降采样）";
-    std::string summary = "模式：" + mode + " · " + curve_axis_summary(data) + " · 横坐标范围 [" +
-                          viewer::format_count(data.source_start) + ", " +
-                          viewer::format_count(end) + ") / 共 " +
-                          viewer::format_count(x_total);
-    if (data.range_full) {
-        summary += view.plot_state.range.full ? "（完整轴范围）" : "（局部请求覆盖完整轴范围）";
-    } else if (!view.plot_state.range.full &&
-               view.plot_state.range.count > data.source_count) {
-        summary += "（请求 " + viewer::format_count(view.plot_state.range.count) +
-                   " 个，已按轴末尾截取为 " +
-                   viewer::format_count(data.source_count) + " 个）";
-    }
-    if (data.rank >= 2) {
-        summary += " · 曲线 [" + viewer::format_count(data.series_start) + ", " +
-                   viewer::format_count(data.series_start + data.series_count) + ") / 共 " +
-                   viewer::format_count(data.series_total) + " 条";
-    }
-    summary += " · 提交 ImPlot " + viewer::format_count(data.point_count()) + " 点";
-    if (data.plot_budget != 0) {
-        summary += " / 预算 " + viewer::format_count(data.plot_budget) + " 点";
-    } else {
-        summary += " / 预算 不限";
-    }
+void draw_plot_summary(const doc::DatasetViewState &view, const viewer::PlotData &data) {
+    std::string summary = viewer::format_count(data.series_count) + " 条曲线  ·  " +
+                          viewer::format_count(data.point_count()) + " 点";
+    if (data.minmax) summary += "  ·  降采样";
+    if (!view.plot_state.range.full && view.plot_state.range.count > data.source_count)
+        summary += "  ·  已截至末尾";
+    if (data.nan_count || data.pos_inf_count || data.neg_inf_count)
+        summary += "  ·  非有限值处断开";
+    if (data.rank > 1)
+        summary += "  ·  横轴 " + std::to_string(data.x_axis) + "，曲线轴 " + std::to_string(data.series_axis);
     draw_wrapped_text(summary, muted_color());
-
-    std::string perf = "读取 " + viewer::format_count(data.read_chunks) + " 块（实际 HDF5 读取 " +
-                       viewer::format_count(data.read_executions) + " 次）· 读取耗时 " +
-                       viewer::format_plot_duration(data.read_ms) + " · 处理耗时 " +
-                       viewer::format_plot_duration(data.process_ms) + " · 准备总耗时 " +
-                       viewer::format_plot_duration(data.total_ms);
-    draw_wrapped_text(perf, muted_color());
-
-    std::string nonfinite = "非有限值（全部曲线合计）：NaN " + viewer::format_count(data.nan_count) +
-                            "，+Inf " + viewer::format_count(data.pos_inf_count) + "，-Inf " +
-                            viewer::format_count(data.neg_inf_count);
-    if (data.nan_count + data.pos_inf_count + data.neg_inf_count > 0) {
-        nonfinite += "；NaN / ±Inf 不参与折线连接，各曲线在这些位置独立断开";
+    if (data.x_precision_lossy || data.y_precision_lossy) {
+        draw_wrapped_text("部分整数超出绘图精度，请在表格中查看原值。", warning_color());
     }
-    draw_wrapped_text(nonfinite, muted_color());
-
-    const bool precision_warning = data.x_precision_lossy || data.y_precision_lossy;
-    if (precision_warning) {
-        std::string warning = "精度提示：ImPlot 使用 double 坐标，整数精确表示边界为 2^53（" +
-                              viewer::format_count(uint64_t{1} << 53) + "）";
-        if (data.x_precision_lossy) warning += "；部分横坐标索引超出该范围，X 轴可能无法区分相邻索引";
-        if (data.y_precision_lossy) warning += "；存在绝对值超出该范围的整数，Y 轴绘图坐标可能损失低位精度";
-        warning += "。表格视图与原始读取仍保留完整整数精度。";
-        draw_wrapped_text(warning, warning_color());
-    } else {
-        draw_wrapped_text("坐标精度：ImPlot 以 double 提交坐标；当前范围的索引与数值均在精确边界内或为浮点数据。",
-                          muted_color());
+    if (ImGui::TreeNode("绘图详情")) {
+        draw_wrapped_text(curve_axis_summary(data), muted_color());
+        text_muted("横坐标 [" + viewer::format_count(data.source_start) + ", " +
+                   viewer::format_count(data.source_start + data.source_count) + ")");
+        text_muted("NaN " + viewer::format_count(data.nan_count) + "  ·  +Inf " +
+                   viewer::format_count(data.pos_inf_count) + "  ·  -Inf " +
+                   viewer::format_count(data.neg_inf_count));
+        draw_wrapped_text("读取 " + viewer::format_count(data.read_chunks) + " 块，访问文件 " +
+                          viewer::format_count(data.read_executions) + " 次，读取耗时 " +
+                          viewer::format_plot_duration(data.read_ms) + "，处理耗时 " +
+                          viewer::format_plot_duration(data.process_ms) + "，共 " +
+                          viewer::format_plot_duration(data.total_ms), muted_color());
+        ImGui::TreePop();
     }
-    (void)session;
 }
 
 void draw_all_nonfinite_state(const viewer::PlotData &data) {
@@ -581,55 +530,25 @@ void draw_dataset_view_mode_switch(app::App &app, doc::FileSession &session,
     const bool can_plot = viewer::supports_plot_view(*view.info);
     const bool can_heatmap = viewer::supports_heatmap_view(*view.info);
     if (!can_plot && !can_heatmap) return;
-    const bool table = view.view_mode == DatasetViewMode::Table;
-    const bool curve = view.view_mode == DatasetViewMode::Curve;
-    const bool heatmap = view.view_mode == DatasetViewMode::Heatmap;
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextColored(accent_color(), "视图");
-    ImGui::SameLine();
-    if (ImGui::RadioButton("表格##ds_mode_table", table)) {
-        if (!table) {
+    auto mode_button = [&](const char *label, DatasetViewMode mode) {
+        const bool active = view.view_mode == mode;
+        if (active) ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_HeaderActive));
+        const bool clicked = ImGui::Button(label, ImVec2(80, 0));
+        if (active) ImGui::PopStyleColor();
+        if (clicked && !active) {
             std::string error;
-            if (!session.set_dataset_view_mode(DatasetViewMode::Table, error)) {
-                app.report_error(error);
-            }
+            if (!session.set_dataset_view_mode(mode, error)) app.report_error(error);
         }
-    }
-    if (ImGui::IsItemHovered()) {
-        wrapped_tooltip("范围表格视图（一维分页 / 二维矩阵窗口 / 高维切片）。");
-    }
+    };
+    mode_button("表格", DatasetViewMode::Table);
     if (can_plot) {
-        ImGui::SameLine();
-        if (ImGui::RadioButton("曲线##ds_mode_curve", curve)) {
-            if (!curve) {
-                std::string error;
-                if (!session.set_dataset_view_mode(DatasetViewMode::Curve, error)) {
-                    app.report_error(error);
-                }
-            }
-        }
-        if (ImGui::IsItemHovered()) {
-            wrapped_tooltip("ImPlot 曲线视图：一维单曲线；二维/高维按行或按列提取单曲线或多曲线，"
-                            "可切换 Min-Max 保峰降采样。");
-        }
+        ImGui::SameLine(0, 2);
+        mode_button("曲线", DatasetViewMode::Curve);
     }
     if (can_heatmap) {
-        ImGui::SameLine();
-        if (ImGui::RadioButton("热图##ds_mode_heatmap", heatmap)) {
-            if (!heatmap) {
-                std::string error;
-                if (!session.set_dataset_view_mode(DatasetViewMode::Heatmap, error)) {
-                    app.report_error(error);
-                }
-            }
-        }
-        if (ImGui::IsItemHovered()) {
-            wrapped_tooltip("矩阵/高维切片热图：复用范围窗口与切片轴选择，按显示分辨率上限分块读取、"
-                            "降采样并使用有限分辨率纹理绘制，NaN/Inf 专用颜色标记。");
-        }
+        ImGui::SameLine(0, 2);
+        mode_button("热图", DatasetViewMode::Heatmap);
     }
-    ImGui::SameLine();
-    text_muted(table ? "当前显示表格" : (curve ? "当前显示曲线" : "当前显示热图"));
     ImGui::Separator();
 }
 
@@ -642,7 +561,9 @@ void draw_dataset_curve_view(app::App &app, doc::FileSession &session) {
     }
     doc::DatasetViewState &view = *view_ptr;
     ImGui::PushID("curve_content");
-    draw_curve_controls(app, session, view);
+    const bool compact = ImGui::GetContentRegionAvail().y < 510 || view.info->space.rank > 2;
+    if (!compact || ImGui::CollapsingHeader("曲线范围与降采样"))
+        draw_curve_controls(app, session, view);
 
     std::string error;
     const viewer::PlotData *data = session.ensure_plot_data(error);
@@ -659,7 +580,7 @@ void draw_dataset_curve_view(app::App &app, doc::FileSession &session) {
         ImGui::PopID();
         return;
     }
-    draw_plot_summary(app, session, view, *data);
+    draw_plot_summary(view, *data);
 
     if (data->point_count() == 0) {
         draw_state_box("##plot_no_points", "没有可绘制数据",
@@ -683,7 +604,7 @@ void draw_dataset_curve_view(app::App &app, doc::FileSession &session) {
         app.plot_ui.fit_pending = true;
     }
 
-    if (ImGui::Button("适配数据范围 / 重置缩放##plot_fit")) {
+    if (ImGui::Button("重置缩放##plot_fit")) {
         app.plot_ui.fit_pending = true;
     }
     if (ImGui::IsItemHovered()) {
@@ -693,7 +614,6 @@ void draw_dataset_curve_view(app::App &app, doc::FileSession &session) {
     ImGui::SameLine();
     text_muted("滚轮缩放 · 拖拽平移 · 双击坐标轴自动适配");
 
-    const viewer::PlotBounds bounds = viewer::plot_bounds(*data);
     const float plot_height = std::max(180.0f, ImGui::GetContentRegionAvail().y - 44.0f);
     bool has_limits = false;
     double x_min = 0.0;
@@ -706,11 +626,18 @@ void draw_dataset_curve_view(app::App &app, doc::FileSession &session) {
 
     if (ImPlot::BeginPlot("##dataset_curve_plot", ImVec2(-1.0f, plot_height),
                           ImPlotFlags_NoTitle)) {
-        ImPlot::SetupAxes("Dataset 逻辑索引", "原始数值");
+        ImPlot::SetupAxes("索引", "原始数值");
         ImPlot::SetupLegend(ImPlotLocation_NorthWest);
         if (app.plot_ui.fit_pending) {
-            ImPlot::SetupAxisLimits(ImAxis_X1, bounds.x_min, bounds.x_max, ImPlotCond_Always);
-            ImPlot::SetupAxisLimits(ImAxis_Y1, bounds.y_min, bounds.y_max, ImPlotCond_Always);
+            const auto bounds = viewer::plot_bounds(*data);
+            // Keep horizontal plateaus and end points clear of the axis border.
+            const auto fit = [](ImAxis axis, double lo, double hi, double margin) {
+                const double pad = hi * margin - lo * margin;
+                ImPlot::SetupAxisLimits(axis, std::isfinite(lo - pad) ? lo - pad : lo,
+                                        std::isfinite(hi + pad) ? hi + pad : hi, ImPlotCond_Always);
+            };
+            fit(ImAxis_X1, bounds.x_min, bounds.x_max, 0.02);
+            fit(ImAxis_Y1, bounds.y_min, bounds.y_max, 0.06);
             app.plot_ui.fit_pending = false;
         }
         for (size_t i = 0; i < data->series.size(); ++i) {
@@ -745,21 +672,22 @@ void draw_dataset_curve_view(app::App &app, doc::FileSession &session) {
     app.plot_ui.hover_y = hover_y;
 
     if (has_limits) {
-        const std::string ranges = "当前坐标范围（绘图 double）：X [" + format_axis_double(x_min) +
+        const std::string ranges = "X [" + format_axis_double(x_min) +
                                    ", " + format_axis_double(x_max) + "] · Y [" +
                                    format_axis_double(y_min) + ", " +
                                    format_axis_double(y_max) + "]";
         draw_wrapped_text(ranges, muted_color());
     }
     if (hover_valid) {
-        std::string hover = "鼠标坐标（double）：X=" + format_axis_double(hover_x) + "，Y=" +
+        std::string hover = "X=" + format_axis_double(hover_x) + "，Y=" +
                             format_axis_double(hover_y);
-        const auto rounded = static_cast<int64_t>(std::llround(hover_x));
-        if (rounded >= 0) {
+        const double rounded = std::round(hover_x);
+        if (rounded >= 0 && rounded < 0x1p64) {
             const uint64_t target = static_cast<uint64_t>(rounded);
             const viewer::PlotSeries *best_series = nullptr;
             size_t best_idx = 0;
-            double best_score = std::numeric_limits<double>::infinity();
+            double best_dx = std::numeric_limits<double>::infinity();
+            double best_dy = std::numeric_limits<double>::infinity();
             for (const auto &series : data->series) {
                 const auto begin = series.source_indices.begin();
                 const auto end = series.source_indices.end();
@@ -771,11 +699,10 @@ void draw_dataset_curve_view(app::App &app, doc::FileSession &session) {
                     const double dx = std::fabs(series.x[idx] - hover_x);
                     const double dy = std::isfinite(series.y[idx])
                                           ? std::fabs(series.y[idx] - hover_y)
-                                          : 1e30;
-                    // Prioritize x proximity, then y proximity to disambiguate series.
-                    const double score = dx * 1e12 + dy;
-                    if (score < best_score) {
-                        best_score = score;
+                                          : std::numeric_limits<double>::infinity();
+                    if (dx < best_dx || (dx == best_dx && dy < best_dy)) {
+                        best_dx = dx;
+                        best_dy = dy;
                         best_series = &series;
                         best_idx = idx;
                     }

@@ -9,6 +9,7 @@
 #include "viewer/format.hpp"
 
 #include <algorithm>
+#include <cstring>
 
 namespace h5b::browser {
 namespace {
@@ -37,14 +38,13 @@ std::string entry_kind_text(const core::ObjectEntry &entry) {
     std::string text;
     switch (entry.kind) {
         case core::ObjectKind::Group:
-            text = "Group";
+            text = "组";
             break;
         case core::ObjectKind::Dataset:
-            text = "Dataset";
-            if (entry.dataset) text += " · " + viewer::type_name_short(entry.dataset->type);
+            text = entry.dataset ? viewer::type_name_short(entry.dataset->type) : "数据集";
             break;
         case core::ObjectKind::NamedDatatype:
-            text = "Named Datatype";
+            text = "命名类型";
             if (entry.named_type) text += " · " + viewer::type_name_short(*entry.named_type);
             break;
         case core::ObjectKind::Other:
@@ -56,6 +56,42 @@ std::string entry_kind_text(const core::ObjectEntry &entry) {
     }
     if (entry.link_kind == core::LinkKind::Soft) text += "（软链接）";
     return text;
+}
+
+void draw_filter_bar(app::App &app, doc::FileSession &session, float width) {
+    const size_t buffer_size = 256;
+    if (app.filter_buffer_session_id != session.id() ||
+        app.filter_buffer_synced != session.filter() ||
+        app.filter_buffer.size() != buffer_size) {
+        app.filter_buffer.assign(buffer_size, '\0');
+        const std::string &filter = session.filter();
+        if (!filter.empty()) {
+            std::memcpy(app.filter_buffer.data(), filter.data(),
+                        std::min(filter.size(), buffer_size - 1));
+        }
+        app.filter_buffer_session_id = session.id();
+        app.filter_buffer_synced = session.filter();
+    }
+    const bool has_filter = !session.filter().empty();
+    const float clear_w = has_filter ? ImGui::GetFrameHeight() + 4.0f : 0.0f;
+    ImGui::SetNextItemWidth(std::max(60.0f, width - clear_w - (has_filter ? ImGui::GetStyle().ItemSpacing.x : 0)));
+    if (ImGui::InputTextWithHint("##group_filter", "筛选名称…",
+                                 app.filter_buffer.data(), app.filter_buffer.size())) {
+        const std::string current(app.filter_buffer.c_str());
+        session.set_filter(current);
+        app.filter_buffer_synced = current;
+    }
+    if (ImGui::IsItemHovered()) {
+        wrapped_tooltip("按名称筛选当前组的直接子项。", 340.0f);
+    }
+    if (has_filter) {
+        ImGui::SameLine();
+        if (ImGui::Button("×##clear_filter", ImVec2(clear_w, 0.0f))) {
+            session.set_filter({});
+            app.filter_buffer_session_id = -1;
+        }
+        if (ImGui::IsItemHovered()) wrapped_tooltip("清除过滤条件");
+    }
 }
 
 } // namespace
@@ -83,7 +119,7 @@ void activate_entry(app::App &app, doc::FileSession &session, const core::Object
     }
     app.clear_error();
     switch (session.location().kind) {
-        case core::ObjectKind::Group: app.set_status("已进入 Group：" + session.location().path); break;
+        case core::ObjectKind::Group: app.set_status("已进入组：" + session.location().path); break;
         case core::ObjectKind::Dataset: app.set_status("已打开 Dataset：" + session.location().path); break;
         case core::ObjectKind::NamedDatatype:
             app.set_status("已打开命名类型：" + session.location().path);
@@ -104,55 +140,32 @@ void draw_group_view(app::App &app, doc::FileSession &session) {
     const std::string name = path == "/" ? "/" : core::hdf5_basename(path);
     ImGui::PushID(("groupview|" + path).c_str());
 
-    // Header.
-    if (ImGui::BeginTable("##group_header", 2,
-                          ImGuiTableFlags_NoPadOuterX | ImGuiTableFlags_SizingStretchProp)) {
-        ImGui::TableSetupColumn("title", ImGuiTableColumnFlags_WidthStretch);
-        ImGui::TableSetupColumn("actions", ImGuiTableColumnFlags_WidthFixed, 196.0f);
-        ImGui::TableNextRow();
-        ImGui::TableNextColumn();
-        badge("Group", object_kind_color(core::ObjectKind::Group, true, false));
-        ImGui::SameLine();
-        ImGui::PushStyleColor(ImGuiCol_Text, accent_color());
-        ImGui::TextUnformatted(name.c_str());
-        ImGui::PopStyleColor();
-        ImGui::TableNextColumn();
-        if (copy_button(app, "复制名称", name, "Group 名称")) {
-        }
-        ImGui::SameLine();
-        if (copy_button(app, "复制路径", path, "HDF5 对象路径")) {
-        }
-        ImGui::EndTable();
-    }
-    ImGui::PushTextWrapPos(0.0f);
-    ImGui::TextColored(muted_color(), "%s · %s 个子项 · %s 个属性", path.c_str(),
-                       viewer::format_count(listing->entries.size()).c_str(),
-                       viewer::format_count(listing->num_attrs).c_str());
-    ImGui::PopTextWrapPos();
-
-    // Sort mode selection.
-    int sort_index = static_cast<int>(session.sort_mode());
-    const char *sort_items[] = {"排序：Group 优先", "排序：名称升序", "排序：名称降序"};
-    ImGui::SetNextItemWidth(190.0f);
-    if (ImGui::Combo("##group_sort", &sort_index, sort_items, 3)) {
-        session.set_sort_mode(static_cast<doc::GroupSortMode>(sort_index));
-    }
+    const float width = ImGui::GetContentRegionAvail().x;
+    const float sort_width = 138;
+    draw_filter_bar(app, session, width - sort_width - ImGui::GetStyle().ItemSpacing.x);
     ImGui::SameLine();
-    if (!session.filter().empty()) {
-        ImGui::TextColored(muted_color(), "过滤：\"%s\"", session.filter().c_str());
-        ImGui::SameLine();
-        if (ImGui::SmallButton("清除过滤##group_clear_filter")) session.set_filter({});
-    } else {
-        text_muted("单击选择并预览，双击进入 Group 或打开对象；右键可复制名称、路径与可用值");
-    }
+    int sort_index = static_cast<int>(session.sort_mode());
+    const char *sort_items[] = {"组优先", "名称升序", "名称降序"};
+    ImGui::SetNextItemWidth(sort_width);
+    if (ImGui::Combo("##group_sort", &sort_index, sort_items, 3))
+        session.set_sort_mode(static_cast<doc::GroupSortMode>(sort_index));
+    const auto &rows = session.visible_entries();
+    ImGui::AlignTextToFramePadding();
+    text_muted(session.filter().empty() ? viewer::format_count(rows.size()) + " 个对象"
+        : viewer::format_count(rows.size()) + " / " + viewer::format_count(listing->entries.size()) + " 个对象");
+    help_marker("单击预览，双击打开，右键复制。");
+    ImGui::SameLine();
+    copy_button(app, "复制路径", path, "组路径");
+    ImGui::SameLine();
+    copy_button(app, "复制名称", name, "组名称");
+    // Keep rows stationary between the two clicks that activate an entry.
+    if (listing->num_attrs && !app.show_preview)
+        draw_attributes_section(app, session, path, "当前组属性", false);
 
-    draw_attributes_section(app, session, path, "Group 属性", true);
-
-    const auto rows = doc::filter_and_sort_entries(*listing, session.filter(), session.sort_mode());
     if (rows.empty()) {
         ImGui::Spacing();
         if (listing->entries.empty()) {
-            draw_empty_state("##empty_group", "此 Group 为空（没有直接子对象）。");
+            draw_empty_state("##empty_group", "此组为空。");
         } else {
             ImGui::PushTextWrapPos(0.0f);
             ImGui::TextColored(muted_color(), "没有匹配过滤条件 \"%s\" 的对象。",
@@ -164,6 +177,7 @@ void draw_group_view(app::App &app, doc::FileSession &session) {
         return;
     }
 
+    const core::ObjectEntry *to_open = nullptr;
     const float table_height = std::max(140.0f, ImGui::GetContentRegionAvail().y);
     if (ImGui::BeginTable("##group_items", 4,
                           ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_BordersInnerV |
@@ -172,7 +186,7 @@ void draw_group_view(app::App &app, doc::FileSession &session) {
                           ImVec2(0.0f, table_height))) {
         ImGui::TableSetupScrollFreeze(0, 1);
         ImGui::TableSetupColumn("名称", ImGuiTableColumnFlags_WidthStretch, 0.32f);
-        ImGui::TableSetupColumn("类别 / 类型", ImGuiTableColumnFlags_WidthStretch, 0.27f);
+        ImGui::TableSetupColumn("类型", ImGuiTableColumnFlags_WidthStretch, 0.27f);
         ImGui::TableSetupColumn("形状", ImGuiTableColumnFlags_WidthStretch, 0.13f);
         ImGui::TableSetupColumn("预览", ImGuiTableColumnFlags_WidthStretch, 0.28f);
         ImGui::TableHeadersRow();
@@ -187,7 +201,7 @@ void draw_group_view(app::App &app, doc::FileSession &session) {
                 if (preview.kind == viewer::PreviewKind::Pending) app.want_fast_frames = true;
 
                 ImGui::TableNextRow();
-                ImGui::PushID(entry.path.c_str());
+                ImGui::PushID(row);
                 ImGui::TableNextColumn();
                 const float row_start_x = ImGui::GetCursorPosX();
                 bool clicked = ImGui::Selectable(
@@ -208,9 +222,9 @@ void draw_group_view(app::App &app, doc::FileSession &session) {
 
                 if (ImGui::BeginPopupContextItem("row_ctx")) {
                     const bool openable = entry.resolved && !entry.cycle;
-                    if (ImGui::MenuItem(entry.kind == core::ObjectKind::Group ? "进入 Group" : "打开",
+                    if (ImGui::MenuItem(entry.kind == core::ObjectKind::Group ? "进入组" : "打开",
                                         nullptr, false, openable)) {
-                        activate_entry(app, session, entry);
+                        to_open = &entry;
                     }
                     ImGui::Separator();
                     if (ImGui::MenuItem("复制名称")) app.copy_text(entry.name, "对象名称");
@@ -286,7 +300,9 @@ void draw_group_view(app::App &app, doc::FileSession &session) {
                            preview.kind == viewer::PreviewKind::NamedType) {
                     preview_color = muted_color();
                 }
-                std::string shown = preview.text;
+                std::string shown = preview.kind == viewer::PreviewKind::Group
+                                        ? viewer::format_count(entry.num_attrs) + " 个属性"
+                                        : preview.text;
                 if (shown.empty()) shown = preview.detail;
                 ImGui::PushStyleColor(ImGuiCol_Text, preview_color);
                 text_ellipsized(shown, std::max(30.0f, ImGui::GetColumnWidth() - 8.0f));
@@ -299,12 +315,13 @@ void draw_group_view(app::App &app, doc::FileSession &session) {
                     if (!session.select_entry(entry.path, error)) app.report_error(error);
                 }
                 if (double_clicked) {
-                    activate_entry(app, session, entry);
+                    to_open = &entry;
                 }
             }
         }
         ImGui::EndTable();
     }
+    if (to_open) activate_entry(app, session, *to_open);
     ImGui::PopID();
 }
 

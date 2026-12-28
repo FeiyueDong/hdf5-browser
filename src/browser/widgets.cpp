@@ -8,6 +8,30 @@
 
 namespace h5b::browser {
 
+ColumnPage draw_column_page(uint64_t count, uint64_t offset) {
+    constexpr uint64_t page_size = 256;
+    if (count <= page_size) return {0, count};
+    auto *storage = ImGui::GetStateStorage();
+    const auto key = ImGui::GetID("##column_page");
+    const uint64_t last = (count - 1) / page_size;
+    uint64_t page = std::min<uint64_t>(storage->GetInt(key), last);
+    ImGui::BeginDisabled(page == 0);
+    if (ImGui::SmallButton("上一组列")) --page;
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    ImGui::BeginDisabled(page == last);
+    if (ImGui::SmallButton("下一组列")) ++page;
+    ImGui::EndDisabled();
+    storage->SetInt(key, static_cast<int>(page));
+    const uint64_t first = page * page_size;
+    const uint64_t end = first + std::min(page_size, count - first);
+    ImGui::SameLine();
+    text_muted("列 " + std::to_string(offset + first) + "–" +
+               std::to_string(offset + end - 1) + " / 共 " + viewer::format_count(count) + " 列");
+    wrapped_tooltip("列分组仅影响显示，复制表格时包含已读范围的所有列。");
+    return {first, end};
+}
+
 void badge(const char *label, const ImVec4 &color) {
     if (!label || !*label) return;
     const ImVec2 text_size = ImGui::CalcTextSize(label);
@@ -38,9 +62,9 @@ std::string object_kind_badge_label(core::ObjectKind kind, bool cycle, bool reso
         }
     }
     switch (kind) {
-        case core::ObjectKind::Group: return "Group";
-        case core::ObjectKind::Dataset: return "Dataset";
-        case core::ObjectKind::NamedDatatype: return "Named Type";
+        case core::ObjectKind::Group: return "组";
+        case core::ObjectKind::Dataset: return "数据集";
+        case core::ObjectKind::NamedDatatype: return "命名类型";
         case core::ObjectKind::Other: return "其他";
         case core::ObjectKind::Unresolved: return "未解析";
     }
@@ -79,7 +103,7 @@ void text_wrapped(std::string_view text, float wrap_width) {
 
 void wrapped_tooltip(const std::string &text, float wrap_width) {
     if (text.empty()) return;
-    if (!ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) return;
+    if (!ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled | ImGuiHoveredFlags_DelayNormal)) return;
     ImGui::BeginTooltip();
     ImGui::PushTextWrapPos(wrap_width);
     ImGui::TextUnformatted(text.c_str());
@@ -130,7 +154,7 @@ std::string fit_text_ellipsis(const std::string &text, float max_width) {
 }
 
 void text_ellipsized(std::string_view text, float max_width) {
-    const std::string fitted = fit_text_ellipsis(std::string(text), max_width);
+    const std::string fitted = fit_text_ellipsis(viewer::single_line_text(text), max_width);
     ImGui::TextUnformatted(fitted.c_str());
 }
 

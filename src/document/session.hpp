@@ -31,7 +31,22 @@ struct HistoryEntry {
 
 enum class GroupSortMode { KindThenName, NameAscending, NameDescending };
 
+// Row pointers are rebuilt when their owning listing or the query changes.
+class GroupRows {
+public:
+    const std::vector<const core::ObjectEntry *> &get(
+        const std::shared_ptr<core::GroupListing> &listing, const std::string &filter,
+        GroupSortMode sort);
+
+private:
+    std::weak_ptr<core::GroupListing> listing_;
+    std::string filter_;
+    GroupSortMode sort_ = GroupSortMode::KindThenName;
+    std::vector<const core::ObjectEntry *> rows_;
+};
+
 struct TreeNodeState {
+    GroupRows children;
     bool expanded = false;
     bool loaded = false;
     std::shared_ptr<core::GroupListing> listing;
@@ -219,6 +234,7 @@ public:
     const std::string &filter() const { return filter_; }
     void set_sort_mode(GroupSortMode mode) { sort_mode_ = mode; }
     GroupSortMode sort_mode() const { return sort_mode_; }
+    const auto &visible_entries() { return visible_rows_.get(current_listing_, filter_, sort_mode_); }
 
     const std::shared_ptr<core::GroupListing> &current_listing() const {
         return current_listing_;
@@ -286,6 +302,7 @@ private:
     viewer::ObjectPreview compute_dataset_preview(const std::string &path,
                                                   const std::shared_ptr<core::DatasetInfo> &info,
                                                   bool on_demand);
+    void trim_listing_cache();
     void put_listing_cache(const std::string &path, std::shared_ptr<core::GroupListing> listing);
     void put_preview_cache(const std::string &path, const viewer::ObjectPreview &preview);
     bool find_entry(const std::string &path, const core::ObjectEntry *&out) const;
@@ -332,6 +349,7 @@ private:
     size_t history_index_ = 0;
     std::string selection_path_;
     std::string filter_;
+    GroupRows visible_rows_;
     GroupSortMode sort_mode_ = GroupSortMode::KindThenName;
 
     std::shared_ptr<core::GroupListing> current_listing_;

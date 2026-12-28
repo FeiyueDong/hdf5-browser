@@ -16,17 +16,12 @@ namespace h5b::app {
 struct AttributeDialogState {
     bool open = false;
     bool open_requested = false;
-    bool close_requested = false;
     int session_id = -1;
     std::string object_path;
     std::string attr_name;
     // For variable-length attributes or values over the preview budget, the
     // user explicitly asks to read the content inside the dialog.
     bool explicit_granted = false;
-    bool explicit_attempted = false;
-    bool explicit_result_ok = false;
-    core::DataRead explicit_read;
-    std::string explicit_error;
 };
 
 struct TextViewState {
@@ -34,7 +29,6 @@ struct TextViewState {
     bool wrap = true;
     bool show_raw_bytes = false;
     bool json_formatted = false;
-    bool json_checked = false;
     bool json_valid = false;
     std::string json_formatted_text;
     std::string input_buffer;
@@ -148,7 +142,6 @@ struct App {
     bool path_edit_active = false;
     int path_edit_session_id = -1;
     std::string path_edit_buffer;
-    std::string path_edit_error;
     bool path_edit_focus_requested = false;
 
     // Filter input buffer (synchronized with the active session's filter).
@@ -175,12 +168,6 @@ struct App {
     TextViewState table_detail_text_state;
     TextViewState modal_text_state;
     TextViewState modal_detail_text_state;
-
-    // String table element detail selection (per current rendered table).
-    int table_selection_session_id = -1;
-    std::string table_selection_location;
-    std::string table_selection_key;
-    size_t table_selection_index = 0;
 
     // H03 range input draft (keyed by session id + dataset path).
     RangeUiDraft range_draft;
@@ -213,7 +200,7 @@ struct App {
     doc::FileSession *session_by_id(int id);
     const doc::FileSession *session_by_id(int id) const;
 
-    bool open_paths(const std::vector<std::string> &paths, bool report_summary = true);
+    bool open_paths(const std::vector<std::string> &paths);
     void open_file_dialog();
     void close_tab(int index);
     void activate_tab(int index);
@@ -234,6 +221,8 @@ struct App {
     void request_settings_dialog();
     void apply_settings_runtime(const viewer::AppSettings &new_settings);
 
+    void reset_view_controls();
+    void refresh_current();
     void process_keyboard_shortcuts();
 };
 

@@ -238,6 +238,33 @@ bool ensure_heatmap_texture(app::App &app, const std::string &key,
     return true;
 }
 
+void plot_heatmap_texture(ImTextureID texture, const viewer::HeatmapData &data) {
+    // Each axis has at most two different bin widths. Map their rectangles
+    // independently so a texture pixel spans exactly the source cells it represents.
+    using viewer::HeatmapAxisSplit;
+    const HeatmapAxisSplit xs[] = {{0, 0}, viewer::heatmap_axis_split(data.col_count, data.display_cols),
+                                   {data.col_count, data.display_cols}};
+    const HeatmapAxisSplit ys[] = {{0, 0}, viewer::heatmap_axis_split(data.row_count, data.display_rows),
+                                   {data.row_count, data.display_rows}};
+    auto uv = [&](int x, int y) {
+        // Texture rows are uploaded in reverse order.
+        return ImVec2(static_cast<float>(xs[x].display) / data.display_cols,
+                      static_cast<float>(data.display_rows - ys[y].display) / data.display_rows);
+    };
+    auto point = [&](int x, int y) {
+        return ImPlotPoint(static_cast<double>(data.col_start + xs[x].source),
+                           static_cast<double>(data.row_start + ys[y].source));
+    };
+    for (int y = 0; y < 2; ++y) {
+        if (ys[y].display == ys[y + 1].display) continue;
+        for (int x = 0; x < 2; ++x) {
+            if (xs[x].display == xs[x + 1].display) continue;
+            ImPlot::PlotImage("##heatmap_image", texture, point(x, y), point(x + 1, y + 1),
+                              uv(x, y + 1), uv(x + 1, y));
+        }
+    }
+}
+
 void draw_heatmap_controls(app::App &app, doc::FileSession &session,
                            doc::DatasetViewState &view, const viewer::HeatmapData &data,
                            double resolved_min, double resolved_max) {
@@ -264,54 +291,56 @@ void draw_heatmap_controls(app::App &app, doc::FileSession &session,
                 app.heatmap_draft.error.clear();
             }
         }
-        ImGui::SameLine();
-        ImGui::TextUnformatted("最小值");
-        ImGui::SameLine();
-        ImGui::BeginDisabled(view.heatmap.auto_color_range);
-        ImGui::PushID("heatmap_color_min");
-        ImGui::SetNextItemWidth(130.0f);
-        bool commit = false;
-        if (ImGui::InputText("##hm_min", app.heatmap_draft.color_min.data(),
-                             app.heatmap_draft.color_min.size(),
-                             ImGuiInputTextFlags_EnterReturnsTrue |
-                                 ImGuiInputTextFlags_AutoSelectAll)) {
-            commit = true;
-        }
-        ImGui::PopID();
-        ImGui::SameLine();
-        ImGui::TextUnformatted("最大值");
-        ImGui::SameLine();
-        ImGui::PushID("heatmap_color_max");
-        ImGui::SetNextItemWidth(130.0f);
-        if (ImGui::InputText("##hm_max", app.heatmap_draft.color_max.data(),
-                             app.heatmap_draft.color_max.size(),
-                             ImGuiInputTextFlags_EnterReturnsTrue |
-                                 ImGuiInputTextFlags_AutoSelectAll)) {
-            commit = true;
-        }
-        ImGui::PopID();
-        ImGui::SameLine();
-        if (ImGui::Button("应用颜色范围##heatmap_apply") || (commit && !view.heatmap.auto_color_range)) {
-            double cmin = 0.0;
-            double cmax = 0.0;
-            std::string error;
-            if (!parse_double_field(app.heatmap_draft.color_min, "颜色最小值", cmin, error) ||
-                !parse_double_field(app.heatmap_draft.color_max, "颜色最大值", cmax, error)) {
-                app.heatmap_draft.error = error;
-            } else {
-                viewer::HeatmapViewState requested = view.heatmap;
-                requested.auto_color_range = false;
-                requested.color_min = cmin;
-                requested.color_max = cmax;
-                if (!session.set_heatmap_view_state(requested, error)) {
+        if (!view.heatmap.auto_color_range) {
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted("下限");
+            ImGui::SameLine();
+            ImGui::PushID("heatmap_color_min");
+            ImGui::SetNextItemWidth(104.0f);
+            bool commit = false;
+            if (ImGui::InputText("##hm_min", app.heatmap_draft.color_min.data(),
+                                 app.heatmap_draft.color_min.size(),
+                                 ImGuiInputTextFlags_EnterReturnsTrue |
+                                     ImGuiInputTextFlags_AutoSelectAll)) {
+                commit = true;
+            }
+            ImGui::PopID();
+            ImGui::SameLine();
+            ImGui::TextUnformatted("上限");
+            ImGui::SameLine();
+            ImGui::PushID("heatmap_color_max");
+            ImGui::SetNextItemWidth(104.0f);
+            if (ImGui::InputText("##hm_max", app.heatmap_draft.color_max.data(),
+                                 app.heatmap_draft.color_max.size(),
+                                 ImGuiInputTextFlags_EnterReturnsTrue |
+                                     ImGuiInputTextFlags_AutoSelectAll)) {
+                commit = true;
+            }
+            ImGui::PopID();
+            ImGui::SameLine();
+            if (ImGui::Button("应用##heatmap_apply") || (commit && !view.heatmap.auto_color_range)) {
+                double cmin = 0.0;
+                double cmax = 0.0;
+                std::string error;
+                if (!parse_double_field(app.heatmap_draft.color_min, "颜色最小值", cmin, error) ||
+                    !parse_double_field(app.heatmap_draft.color_max, "颜色最大值", cmax, error)) {
                     app.heatmap_draft.error = error;
                 } else {
-                    app.heatmap_draft.error.clear();
+                    viewer::HeatmapViewState requested = view.heatmap;
+                    requested.auto_color_range = false;
+                    requested.color_min = cmin;
+                    requested.color_max = cmax;
+                    if (!session.set_heatmap_view_state(requested, error)) {
+                        app.heatmap_draft.error = error;
+                    } else {
+                        app.heatmap_draft.error.clear();
+                    }
                 }
             }
         }
-        ImGui::EndDisabled();
 
+        if (view.heatmap.auto_color_range && ImGui::GetContentRegionAvail().x > 480)
+            ImGui::SameLine(0, 18);
         ImGui::AlignTextToFramePadding();
         ImGui::TextUnformatted("色标");
         ImGui::SameLine();
@@ -346,75 +375,41 @@ void draw_heatmap_controls(app::App &app, doc::FileSession &session,
             ImGui::EndCombo();
         }
         ImGui::SameLine();
-        text_muted("当前颜色范围 [" + viewer::format_float64_compact(resolved_min, 7) + ", " +
-                   viewer::format_float64_compact(resolved_max, 7) + "]" +
-                   (view.heatmap.auto_color_range ? "（自动）" : "（手动）"));
-
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextUnformatted("特殊值：");
-        ImGui::SameLine();
-        draw_swatch(ImVec4(0.35f, 0.35f, 0.35f, 1.0f), "NaN");
-        ImGui::SameLine();
-        draw_swatch(ImVec4(1.0f, 0.15f, 0.85f, 1.0f), "+Inf");
-        ImGui::SameLine();
-        draw_swatch(ImVec4(0.0f, 0.85f, 0.95f, 1.0f), "-Inf");
-        ImGui::SameLine();
-        text_muted("混合格：有限值均值与灰色混合（降采样时）");
+        text_muted(viewer::format_float64_compact(resolved_min, 6) + " – " +
+                   viewer::format_float64_compact(resolved_max, 6));
+        if (data.nan_count || data.pos_inf_count || data.neg_inf_count) {
+            draw_swatch(ImVec4(0.35f, 0.35f, 0.35f, 1.0f), "NaN");
+            ImGui::SameLine();
+            draw_swatch(ImVec4(1.0f, 0.15f, 0.85f, 1.0f), "+Inf");
+            ImGui::SameLine();
+            draw_swatch(ImVec4(0.0f, 0.85f, 0.95f, 1.0f), "-Inf");
+            help_marker("同时包含有限值和非有限值的格子会混入灰色。");
+        }
 
         if (!app.heatmap_draft.error.empty()) {
             draw_wrapped_text(app.heatmap_draft.error, error_color());
         }
 
-        // Summary lines.
-        std::string summary = "热图 · 源窗口：行 [" +
-                              viewer::format_count(data.row_start) + ", " +
-                              viewer::format_count(data.row_start + data.row_count) + ") / 共 " +
-                              viewer::format_count(data.total_rows) + " 行，列 [" +
-                              viewer::format_count(data.col_start) + ", " +
-                              viewer::format_count(data.col_start + data.col_count) + ") / 共 " +
-                              viewer::format_count(data.total_cols) + " 列";
-        if (data.rank >= 3) {
-            summary += "，X=Axis " + std::to_string(data.x_axis) + "，Y=Axis " +
-                       std::to_string(data.y_axis);
-            std::string fixed_text;
-            for (int i = 0; i < data.rank; ++i) {
-                if (i == data.x_axis || i == data.y_axis) continue;
-                const size_t k = static_cast<size_t>(i);
-                if (!fixed_text.empty()) fixed_text += "，";
-                fixed_text += "Axis " + std::to_string(i) + "=" +
-                              std::to_string(k < data.fixed.size() ? data.fixed[k] : 0);
+        if (data.state == ReadState::Success) {
+            std::string summary = "行 " + viewer::format_count(data.row_start) + "–" +
+                                  viewer::format_count(data.row_start + data.row_count - 1) +
+                                  "  ·  列 " + viewer::format_count(data.col_start) + "–" +
+                                  viewer::format_count(data.col_start + data.col_count - 1);
+            if (data.display_rows != data.row_count || data.display_cols != data.col_count)
+                summary += "  ·  降采样（有限值均值）";
+            draw_wrapped_text(summary, muted_color());
+            if (ImGui::TreeNode("热图详情")) {
+                text_muted("NaN " + viewer::format_count(data.nan_count) + "  ·  +Inf " +
+                           viewer::format_count(data.pos_inf_count) + "  ·  -Inf " +
+                           viewer::format_count(data.neg_inf_count));
+                draw_wrapped_text("读取 " + viewer::format_count(data.read_chunks) + " 块，访问文件 " +
+                                  viewer::format_count(data.read_executions) + " 次，读取耗时 " +
+                                  viewer::format_plot_duration(data.read_ms) + "，处理耗时 " +
+                                  viewer::format_plot_duration(data.process_ms) + "，共 " +
+                                  viewer::format_plot_duration(data.total_ms), muted_color());
+                ImGui::TreePop();
             }
-            if (!fixed_text.empty()) summary += "，固定 " + fixed_text;
         }
-        summary += " · 显示网格 " + viewer::format_count(data.display_cols) + " 列 × " +
-                   viewer::format_count(data.display_rows) + " 行";
-        if (data.display_rows != data.row_count || data.display_cols != data.col_count) {
-            summary += "（降采样：每格为源单元格有限值均值，保留 NaN/Inf 特殊标记）";
-        } else {
-            summary += "（与源窗口 1:1）";
-        }
-        draw_wrapped_text(summary, muted_color());
-
-        std::string perf = "读取 " + viewer::format_count(data.read_chunks) +
-                           " 块（实际 HDF5 读取 " +
-                           viewer::format_count(data.read_executions) + " 次）· 读取耗时 " +
-                           viewer::format_plot_duration(data.read_ms) + " · 处理耗时 " +
-                           viewer::format_plot_duration(data.process_ms) + " · 准备总耗时 " +
-                           viewer::format_plot_duration(data.total_ms) + " · 有限值 " +
-                           viewer::format_count(data.finite_count) + "，NaN " +
-                           viewer::format_count(data.nan_count) + "，+Inf " +
-                           viewer::format_count(data.pos_inf_count) + "，-Inf " +
-                           viewer::format_count(data.neg_inf_count);
-        draw_wrapped_text(perf, muted_color());
-
-        const auto &res = session.settings().resource;
-        text_muted("读取预算：单块最多 " + (res.max_read_elements == 0
-                                              ? std::string("不限")
-                                              : viewer::format_count(res.max_read_elements)) +
-                   " 元素 / " + (res.max_read_bytes == 0
-                                    ? std::string("不限")
-                                    : viewer::format_byte_size(res.max_read_bytes)) +
-                   "；热图显示分辨率上限可在“视图 → 设置…”中调整");
     }
     ImGui::EndChild();
     ImGui::PopStyleColor();
@@ -483,6 +478,8 @@ void draw_dataset_heatmap_view(app::App &app, doc::FileSession &session) {
         ImGui::PopID();
         return;
     }
+    // Manual edits can change the mapping during this frame.
+    color_ok = viewer::resolve_heatmap_color_range(*data, view.heatmap, color_min, color_max, color_error);
     if (!color_ok) {
         draw_state_box("##heatmap_color_state", "颜色范围无效",
                        color_error.empty() ? "颜色范围无效。" : color_error, error_color());
@@ -512,9 +509,9 @@ void draw_dataset_heatmap_view(app::App &app, doc::FileSession &session) {
     }
 
     bool reset_fit_clicked = false;
-    if (ImGui::Button("适配当前窗口 / 重置缩放##heatmap_fit")) reset_fit_clicked = true;
+    if (ImGui::Button("重置缩放##heatmap_fit")) reset_fit_clicked = true;
     if (ImGui::IsItemHovered()) {
-        wrapped_tooltip("将当前基质窗口范围适配到视图；之后可用 ImPlot 原生滚轮缩放、拖拽平移。");
+        wrapped_tooltip("将当前矩阵窗口范围适配到视图；之后可用 ImPlot 原生滚轮缩放、拖拽平移。");
     }
     ImGui::SameLine();
     text_muted("滚轮缩放 · 拖拽平移 · 双击坐标轴自动适配");
@@ -545,11 +542,7 @@ void draw_dataset_heatmap_view(app::App &app, doc::FileSession &session) {
             ImPlot::SetupAxisLimits(ImAxis_Y1, y0, y1, ImPlotCond_Always);
             app.heatmap_ui.fit_pending = false;
         }
-        ImPlot::PlotImage("##heatmap_image", static_cast<ImTextureID>(app.heatmap_ui.texture),
-                          ImPlotPoint(static_cast<double>(data->col_start),
-                                      static_cast<double>(data->row_start)),
-                          ImPlotPoint(static_cast<double>(data->col_start + data->col_count),
-                                      static_cast<double>(data->row_start + data->row_count)));
+        plot_heatmap_texture(static_cast<ImTextureID>(app.heatmap_ui.texture), *data);
         if (ImPlot::IsPlotHovered()) {
             const ImPlotPoint mouse = ImPlot::GetPlotMousePos();
             if (std::isfinite(mouse.x) && std::isfinite(mouse.y)) {
@@ -587,7 +580,7 @@ void draw_dataset_heatmap_view(app::App &app, doc::FileSession &session) {
     ImPlot::ColormapScale("数值", color_min, color_max, ImVec2(colorbar_w, plot_height), "%g", 0,
                           static_cast<ImPlotColormap>(view.heatmap.colormap));
 
-    std::string info = "当前坐标范围（源索引）：列 [" + viewer::format_float64_compact(x_min, 7) +
+    std::string info = "列 [" + viewer::format_float64_compact(x_min, 7) +
                        ", " + viewer::format_float64_compact(x_max, 7) + "] · 行 [" +
                        viewer::format_float64_compact(y_min, 7) + ", " +
                        viewer::format_float64_compact(y_max, 7) + "] · 显示网格 " +
@@ -599,16 +592,14 @@ void draw_dataset_heatmap_view(app::App &app, doc::FileSession &session) {
     draw_wrapped_text(info, muted_color());
 
     if (hover_valid) {
-        std::string line = "鼠标：列 " + std::to_string(hover_sample.source_col) + "/" +
-                           std::to_string(data->total_cols - 1) + "，行 " +
-                           std::to_string(hover_sample.source_row) + "/" +
-                           std::to_string(data->total_rows - 1) + " · 显示格 [" +
-                           std::to_string(hover_sample.display_row) + ", " +
-                           std::to_string(hover_sample.display_col) + "] · ";
+        const bool sampled = data->display_rows != data->row_count ||
+                             data->display_cols != data->col_count;
+        std::string line = "行 " + std::to_string(hover_sample.source_row) + "  ·  列 " +
+                           std::to_string(hover_sample.source_col) + "  ·  ";
         const auto flag = static_cast<viewer::HeatmapCellFlag>(hover_sample.flag);
         if (flag == viewer::HeatmapCellFlag::Finite ||
             flag == viewer::HeatmapCellFlag::MixedNonFinite) {
-            line += "值=" + viewer::format_float64_roundtrip(hover_sample.value);
+            line += (sampled ? "均值 " : "值 ") + viewer::format_float64_roundtrip(hover_sample.value);
         }
         if (flag != viewer::HeatmapCellFlag::Finite) {
             if (flag == viewer::HeatmapCellFlag::Finite ||
@@ -617,8 +608,8 @@ void draw_dataset_heatmap_view(app::App &app, doc::FileSession &session) {
             }
             line += "标记=" + std::string(viewer::heatmap_cell_flag_label(hover_sample.flag));
         }
-        if (data->display_rows != data->row_count || data->display_cols != data->col_count) {
-            line += " · 覆盖源范围 行 [" +
+        if (sampled) {
+            line += " · 覆盖行 [" +
                     std::to_string(hover_sample.source_row_begin) + ", " +
                     std::to_string(hover_sample.source_row_end) + ")，列 [" +
                     std::to_string(hover_sample.source_col_begin) + ", " +

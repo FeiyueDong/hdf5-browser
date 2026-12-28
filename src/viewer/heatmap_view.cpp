@@ -511,6 +511,12 @@ HeatmapData HeatmapDataBuilder::finish() {
     return out;
 }
 
+HeatmapAxisSplit heatmap_axis_split(uint64_t source_count, uint64_t display_count) {
+    if (!display_count || display_count > source_count) return {};
+    const uint64_t split = bucket_rem(source_count, display_count);
+    return {bucket_boundary(split, source_count, display_count), split};
+}
+
 bool heatmap_sample_at(const HeatmapData &data, double col_coordinate, double row_coordinate,
                        HeatmapCellSample &out) {
     out = HeatmapCellSample{};
@@ -518,7 +524,7 @@ bool heatmap_sample_at(const HeatmapData &data, double col_coordinate, double ro
         !std::isfinite(row_coordinate)) {
         return false;
     }
-    if (data.col_count == 0 || data.row_count == 0 || data.display_cols == 0 ||
+    if (data.display_cols > data.col_count || data.display_rows > data.row_count || data.display_cols == 0 ||
         data.display_rows == 0) {
         return false;
     }

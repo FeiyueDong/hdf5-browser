@@ -55,9 +55,6 @@ bool draw_u64_row(const char *label, const char *id, uint64_t &value, bool allow
     if (ImGui::InputScalar("##value", ImGuiDataType_U64, &edit, nullptr, nullptr, "%llu",
                            ImGuiInputTextFlags_CharsDecimal)) {
         value = static_cast<uint64_t>(edit);
-        if (allow_unlimited && value == 0) {
-            // Typing 0 in an unlimited-capable field means unlimited.
-        }
         changed = true;
     }
     if (allow_unlimited) {
@@ -104,28 +101,8 @@ void draw_plot_tab(AppSettings &draft) {
                      "所有曲线输出点数之和的硬上限；0 = 不限。");
         draw_u64_row("绘图缓存条目上限", "plot_cache_entries", draft.plot.plot_cache_entries,
                      true, 24, "曲线/热图准备数据缓存容量；0 = 不限。");
-        ImGui::TableNextRow();
-        ImGui::TableNextColumn();
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextUnformatted("绘图缓存字节上限");
-        ImGui::TableNextColumn();
-        bool cache_bytes_unlimited = draft.plot.plot_cache_bytes == 0;
-        if (ImGui::Checkbox("不限##plot_cache_bytes_unlim", &cache_bytes_unlimited)) {
-            draft.plot.plot_cache_bytes =
-                cache_bytes_unlimited ? 0 : default_settings().plot.plot_cache_bytes;
-        }
-        ImGui::SameLine();
-        ImGui::BeginDisabled(cache_bytes_unlimited);
-        unsigned long long cache_bytes =
-            static_cast<unsigned long long>(draft.plot.plot_cache_bytes);
-        ImGui::SetNextItemWidth(180.0f);
-        if (ImGui::InputScalar("##plot_cache_bytes", ImGuiDataType_U64, &cache_bytes, nullptr,
-                               nullptr, "%llu", ImGuiInputTextFlags_CharsDecimal)) {
-            draft.plot.plot_cache_bytes = static_cast<uint64_t>(cache_bytes);
-        }
-        ImGui::EndDisabled();
-        ImGui::SameLine();
-        text_muted(viewer::format_byte_size(draft.plot.plot_cache_bytes));
+        draw_u64_row("绘图缓存字节上限", "plot_cache_bytes", draft.plot.plot_cache_bytes,
+                     true, default_settings().plot.plot_cache_bytes, "曲线和热图各自的缓存容量。");
         draw_u64_row("热图最大显示行数", "plot_hm_rows", draft.plot.heatmap_max_rows, true, 512,
                      "大型矩阵按此分辨率上限分块读取并降采样显示；0 = 不限（注意资源消耗）。");
         draw_u64_row("热图最大显示列数", "plot_hm_cols", draft.plot.heatmap_max_cols, true, 512,
@@ -134,8 +111,7 @@ void draw_plot_tab(AppSettings &draft) {
     }
     ImGui::Spacing();
     ImGui::PushTextWrapPos(0.0f);
-    text_muted("说明：模型输入为 0 即表示不限。单次 HDF5 读取仍受“资源管理（高级）”中的单次读取预算约束，"
-               "大型数据通过分块读取、降采样和缓存处理。");
+    text_muted("单次读取上限可在“资源管理”里调整。");
     ImGui::PopTextWrapPos();
 }
 
@@ -240,29 +216,25 @@ void draw_settings_dialog(app::App &app) {
         return;
     }
 
-    text_muted("配置文件：" + (app.settings_path.empty() ? std::string("（不可用）") : app.settings_path));
+    text_muted("配置文件");
+    wrapped_tooltip(app.settings_path.empty() ? "未设置" : app.settings_path);
     ImGui::Spacing();
     bool apply_clicked = false;
-    bool cancel_clicked = false;
+    bool cancel_clicked = ImGui::IsKeyPressed(ImGuiKey_Escape, false);
     bool reset_clicked = false;
 
     if (ImGui::BeginTabBar("##settings_tabs")) {
-        if (ImGui::BeginTabItem("数据展示")) {
-            draw_display_tab(app.settings_draft);
-            ImGui::EndTabItem();
-        }
-        if (ImGui::BeginTabItem("绘图设置")) {
-            draw_plot_tab(app.settings_draft);
-            ImGui::EndTabItem();
-        }
-        if (ImGui::BeginTabItem("资源管理（高级）")) {
-            const ImVec2 avail = ImGui::GetContentRegionAvail();
-            ImGui::BeginChild("##resource_scroll",
-                              ImVec2(avail.x, std::max(120.0f, avail.y - ImGui::GetFrameHeightWithSpacing() * 2.0f)));
-            draw_resource_tab(app.settings_draft);
+        auto tab = [&](const char *label, auto draw) {
+            if (!ImGui::BeginTabItem(label)) return;
+            const float height = ImGui::GetContentRegionAvail().y - ImGui::GetFrameHeightWithSpacing() * 2;
+            ImGui::BeginChild("##settings_scroll", ImVec2(0, std::max(120.0f, height)));
+            draw(app.settings_draft);
             ImGui::EndChild();
             ImGui::EndTabItem();
-        }
+        };
+        tab("数据展示", draw_display_tab);
+        tab("绘图设置", draw_plot_tab);
+        tab("资源管理（高级）", draw_resource_tab);
         ImGui::EndTabBar();
     }
 
@@ -307,7 +279,7 @@ void draw_settings_dialog(app::App &app) {
             } else {
                 app.apply_settings_runtime(normalized);
                 app.settings_error.clear();
-                app.set_status("设置已保存并应用：" + app.settings_path);
+                app.set_status("设置已保存并应用");
                 ImGui::CloseCurrentPopup();
                 app.settings_open = false;
             }

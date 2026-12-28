@@ -607,7 +607,7 @@ std::string compound_rows_tsv(const core::CompoundRead &read,
     std::string out;
     if (read.state != ReadState::Success || read.count == 0 || read.fields.empty()) return out;
     out += "Index";
-    for (const std::string &name : display_fields) out += '\t' + name;
+    for (const std::string &name : display_fields) out += '\t' + escape_tsv_cell(name);
     out += '\n';
 
     std::vector<const core::CompoundFieldBuffer *> ordered;
@@ -649,40 +649,53 @@ ObjectPreview make_compound_preview(const core::TypeInfo &type, const core::Spac
     }
     preview.has_value_for_copy = true;
     std::string compact;
-    std::string full;
     const size_t rows = static_cast<size_t>(std::min<uint64_t>(read.count, read.scalar_space ? 1 : 8));
-    for (size_t r = 0; r < rows; ++r) {
-        std::string row_text;
-        for (size_t f = 0; f < read.fields.size(); ++f) {
-            const auto &field = read.fields[static_cast<size_t>(f)];
-            if (f) row_text += ", ";
-            row_text += field.name + "=";
-            if (r < field.data.size()) {
-                row_text += compound_cell_display(field.type, field.data, r);
-            }
-        }
-        if (r) {
-            compact += " | ";
-            full += '\n';
-        }
-        compact += single_line_text(row_text);
-        full += row_text;
-    }
-    const bool complete = read.scalar_space ||
+    const bool all_rows = read.scalar_space ||
                           (read.start == 0 && read.count == read.total_records &&
                            rows == static_cast<size_t>(read.count));
-    const auto truncated = utf8_truncate_codepoints(
-        compact, std::max<size_t>(config.display.list_text_chars, 120));
-    preview.text = truncated.text;
-    if (truncated.truncated || !complete) {
-        preview.truncated = true;
-        preview.text += "…";
+    const bool all_fields = !type.truncated && read.fields.size() == type.members.size();
+    preview.has_full_value = all_rows && all_fields;
+    // Record separators and string escaping differ between display and copy.
+    // Only an actual array summary omits values from a complete record.
+    const bool summarized = std::any_of(read.fields.begin(), read.fields.end(), [](const auto &field) {
+        const auto &dims = field.type.array_dims;
+        return field.type.type_class == TypeClass::Array &&
+               (dims.size() != 1 || dims.front() > kArrayCellInlineLimit);
+    });
+    for (size_t r = 0; r < rows; ++r) {
+        if (r) {
+            compact += " | ";
+            if (preview.has_full_value) preview.full_value += '\n';
+        }
+        std::string row_text;
+        for (size_t f = 0; f < read.fields.size(); ++f) {
+            const auto &field = read.fields[f];
+            if (f) {
+                row_text += ", ";
+                if (preview.has_full_value) preview.full_value += ", ";
+            }
+            const auto display = compound_cell_display(field.type, field.data, r);
+            row_text += field.name + "=" + display;
+            if (!preview.has_full_value) continue;
+            preview.full_value += field.name + "=";
+            if (field.type.type_class == TypeClass::Array || field.type.type_class == TypeClass::String)
+                preview.full_value += compound_cell_value(field.type, field.data, r);
+            else
+                preview.full_value += display;
+        }
+        compact += single_line_text(row_text);
     }
-    preview.has_full_value = complete;
-    if (complete) preview.full_value = full;
-    if (!complete) {
+    const auto truncated = utf8_truncate_codepoints(compact, config.display.list_text_chars);
+    preview.text = truncated.text;
+    preview.truncated = truncated.truncated || !preview.has_full_value || summarized;
+    if (truncated.truncated || !all_rows) preview.text += "…";
+    if (!all_rows) {
         preview.detail = "仅显示前 " + format_count(rows) + " 条记录（共 " +
                          format_count(read.total_records) + " 条）";
+    }
+    if (!all_fields) {
+        if (!preview.detail.empty()) preview.detail += " · ";
+        preview.detail += "仅含可读取字段";
     }
     (void)space;
     return preview;

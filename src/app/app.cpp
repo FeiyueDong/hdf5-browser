@@ -4,6 +4,7 @@
 #include "browser/heatmap_ui.hpp"
 #include "browser/theme.hpp"
 #include "core/error.hpp"
+#include "viewer/text.hpp"
 #include "platform/file_dialog.hpp"
 #include "platform/path.hpp"
 #include "platform/settings_file.hpp"
@@ -130,7 +131,7 @@ bool App::init(const std::vector<std::string> &args) {
     ImPlot::CreateContext();
     ImGuiIO &io = ImGui::GetIO();
     io.ConfigWindowsMoveFromTitleBarOnly = true;
-    io.IniFilename = nullptr; // no stray imgui.ini; settings management is a later stage
+    io.IniFilename = nullptr; // App settings are managed separately.
     ImGui_ImplGlfw_InitForOpenGL(window, true);
     ImGui_ImplOpenGL3_Init(glsl_version.c_str());
     browser::apply_theme(dark_theme);
@@ -175,7 +176,7 @@ bool App::init(const std::vector<std::string> &args) {
     }
     settings_draft = settings;
 
-    status_message = "请打开 HDF5 文件（Ctrl+O），或将文件拖放到窗口";
+    status_message.clear();
     if (!args.empty()) {
         open_paths(args);
     }
@@ -193,7 +194,7 @@ int App::run() {
         glfwWaitEventsTimeout(wait_seconds);
         if (glfwWindowShouldClose(window)) break;
 
-        if (!dropped_paths.empty()) {
+        if (!dropped_paths.empty() && !attribute_dialog.open && !settings_open && !about_open) {
             auto paths = std::move(dropped_paths);
             dropped_paths.clear();
             open_paths(paths);
@@ -202,9 +203,11 @@ int App::run() {
         ImGui_ImplOpenGL3_NewFrame();
         ImGui_ImplGlfw_NewFrame();
         ImGui::NewFrame();
-        if (doc::FileSession *session = active_session()) session->begin_ui_frame();
         process_keyboard_shortcuts();
         browser::draw_main_ui(*this);
+        // Give immediate-mode layout, focus and navigation a follow-up frame.
+        want_fast_frames |= ImGui::IsAnyItemActive() || ImGui::IsMouseReleased(0) ||
+                            ImGui::IsMouseReleased(1) || ImGui::GetIO().WantTextInput;
         ImGui::Render();
 
         int fb_width = 0;
@@ -259,8 +262,7 @@ const doc::FileSession *App::session_by_id(int id) const {
     return nullptr;
 }
 
-bool App::open_paths(const std::vector<std::string> &paths, bool report_summary) {
-    (void)report_summary;
+bool App::open_paths(const std::vector<std::string> &paths) {
     std::vector<std::string> errors;
     int opened = 0;
     int switched = 0;
@@ -338,6 +340,7 @@ void App::activate_tab(int index) {
     cancel_path_edit();
     close_attribute_dialog();
     filter_buffer_session_id = -1;
+    clear_error();
     const auto *session = active_session();
     if (session) set_status("当前文件：" + session->display_name());
 }
@@ -363,11 +366,7 @@ void App::close_tab(int index) {
         --active_index;
     }
     if (path_edit_active && path_edit_session_id == closed_id) cancel_path_edit();
-    if (attribute_dialog.session_id == closed_id || attribute_dialog.open) close_attribute_dialog();
-    if (table_selection_session_id == closed_id) {
-        table_selection_session_id = -1;
-        table_selection_key.clear();
-    }
+    if (attribute_dialog.session_id == closed_id) close_attribute_dialog();
     if (filter_buffer_session_id == closed_id) filter_buffer_session_id = -1;
     text_state = TextViewState{};
     table_detail_text_state = TextViewState{};
@@ -384,9 +383,11 @@ void App::clear_error() { error_message.clear(); }
 void App::set_status(std::string message) { status_message = std::move(message); }
 
 void App::copy_text(const std::string &text, const std::string &what) {
-    ImGuiIO &io = ImGui::GetIO();
-    io.SetClipboardTextFn(io.ClipboardUserData, text.c_str());
+    // The platform clipboard accepts NUL-terminated UTF-8 only.
+    const bool escaped = text.find('\0') != std::string::npos || !viewer::utf8_is_valid(text);
+    ImGui::SetClipboardText(escaped ? viewer::sanitize_display_text(text).c_str() : text.c_str());
     std::string message = "已复制：" + what;
+    if (escaped) message += "（特殊字节已转义）";
     if (text.empty()) message += "（空内容）";
     set_status(std::move(message));
 }
@@ -394,13 +395,12 @@ void App::copy_text(const std::string &text, const std::string &what) {
 void App::start_path_edit() {
     doc::FileSession *session = active_session();
     if (!session) return;
-    const size_t capacity = 1024;
+    const size_t capacity = std::max<size_t>(4096, session->location().path.size() + 1024);
     path_edit_active = true;
     path_edit_session_id = session->id();
     path_edit_buffer.assign(capacity, '\0');
     const std::string &path = session->location().path;
     std::memcpy(path_edit_buffer.data(), path.data(), std::min(path.size(), capacity - 1));
-    path_edit_error.clear();
     path_edit_focus_requested = true;
 }
 
@@ -408,7 +408,6 @@ void App::cancel_path_edit() {
     path_edit_active = false;
     path_edit_session_id = -1;
     path_edit_buffer.clear();
-    path_edit_error.clear();
     path_edit_focus_requested = false;
 }
 
@@ -421,7 +420,6 @@ bool App::commit_path_edit() {
     const std::string typed(path_edit_buffer.c_str());
     std::string error;
     if (!session->navigate_to_path(typed, error)) {
-        path_edit_error = error;
         path_edit_focus_requested = true;
         report_error("无法定位到 \"" + typed + "\"：\n" + error);
         return false;
@@ -429,7 +427,6 @@ bool App::commit_path_edit() {
     path_edit_active = false;
     path_edit_session_id = -1;
     path_edit_buffer.clear();
-    path_edit_error.clear();
     clear_error();
     set_status("已定位：" + session->location().path);
     return true;
@@ -449,14 +446,7 @@ void App::request_attribute_dialog(const std::string &object_path, const std::st
 }
 
 void App::close_attribute_dialog() {
-    attribute_dialog.open = false;
-    attribute_dialog.open_requested = false;
-    attribute_dialog.close_requested = false;
-    attribute_dialog.explicit_granted = false;
-    attribute_dialog.explicit_attempted = false;
-    attribute_dialog.explicit_result_ok = false;
-    attribute_dialog.explicit_read = core::DataRead{};
-    attribute_dialog.explicit_error.clear();
+    attribute_dialog = {};
 }
 
 void App::request_settings_dialog() {
@@ -468,14 +458,34 @@ void App::apply_settings_runtime(const viewer::AppSettings &new_settings) {
     for (auto &session : sessions) {
         if (session) session->apply_settings(settings);
     }
-    plot_ui = PlotUiState{};
-    heatmap_draft = HeatmapUiDraft{};
+    reset_view_controls();
+}
+
+void App::reset_view_controls() {
+    range_draft = {};
+    compound_draft = {};
+    array_draft = {};
+    plot_draft = {};
+    plot_ui = {};
+    heatmap_draft = {};
     heatmap_ui.key.clear();
     heatmap_ui.fit_key.clear();
     heatmap_ui.fit_pending = true;
-    range_draft.error.clear();
-    compound_draft.error.clear();
-    plot_draft.error.clear();
+    text_state = {};
+    table_detail_text_state = {};
+}
+
+void App::refresh_current() {
+    auto *session = active_session();
+    if (!session) return;
+    std::string error;
+    if (!session->refresh_location(error)) {
+        report_error("刷新失败：" + error);
+        return;
+    }
+    clear_error();
+    reset_view_controls();
+    set_status("已刷新：" + session->location().path);
 }
 
 void App::process_keyboard_shortcuts() {
@@ -538,24 +548,7 @@ void App::process_keyboard_shortcuts() {
         }
         return;
     }
-    if (!ctrl && !alt && ImGui::IsKeyPressed(ImGuiKey_F5, false)) {
-        if (doc::FileSession *session = active_session()) {
-            std::string error;
-            if (session->refresh_location(error)) {
-                clear_error();
-                range_draft = RangeUiDraft{}; // dataset range may have reset to defaults
-                plot_draft = PlotUiDraft{};
-                plot_ui = PlotUiState{};
-                heatmap_draft = HeatmapUiDraft{};
-                heatmap_ui.key.clear();
-                heatmap_ui.fit_key.clear();
-                heatmap_ui.fit_pending = true;
-                set_status("已刷新：" + session->location().path);
-            } else {
-                report_error("刷新失败：" + error);
-            }
-        }
-    }
+    if (!ctrl && !alt && ImGui::IsKeyPressed(ImGuiKey_F5, false)) refresh_current();
 }
 
 } // namespace h5b::app

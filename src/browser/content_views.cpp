@@ -17,35 +17,21 @@
 namespace h5b::browser {
 namespace {
 
-void draw_object_header(app::App &app, doc::FileSession &session, const char *kind_badge,
-                        const ImVec4 &kind_color, const std::string &name,
-                        const core::ObjectKind kind, const core::ObjectDescription &desc) {
-    (void)kind;
-    ImGui::PushID(desc.path.c_str());
-    if (ImGui::BeginTable("##obj_header", 2,
-                          ImGuiTableFlags_NoPadOuterX | ImGuiTableFlags_SizingStretchProp)) {
-        ImGui::TableSetupColumn("title", ImGuiTableColumnFlags_WidthStretch);
-        ImGui::TableSetupColumn("actions", ImGuiTableColumnFlags_WidthFixed, 196.0f);
-        ImGui::TableNextRow();
-        ImGui::TableNextColumn();
-        badge(kind_badge, kind_color);
-        ImGui::SameLine();
-        ImGui::PushStyleColor(ImGuiCol_Text, accent_color());
-        ImGui::TextUnformatted(name.c_str());
-        ImGui::PopStyleColor();
-        ImGui::TableNextColumn();
-        if (copy_button(app, "复制名称", name, "对象名称")) {
-        }
-        ImGui::SameLine();
-        if (copy_button(app, "复制路径", desc.path, "HDF5 对象路径")) {
-        }
-        ImGui::EndTable();
-    }
-    ImGui::PushTextWrapPos(0.0f);
-    ImGui::TextColored(muted_color(), "%s", desc.path.c_str());
-    ImGui::PopTextWrapPos();
-    ImGui::PopID();
-    (void)session;
+void draw_object_header(app::App &app, const core::ObjectDescription &desc) {
+    const auto name = core::hdf5_basename(desc.path);
+    kind_badge(desc.kind, false, true);
+    ImGui::SameLine();
+    const float width = ImGui::GetContentRegionAvail().x;
+    const float actions = ImGui::CalcTextSize("复制名称复制路径").x +
+                          4 * ImGui::GetStyle().FramePadding.x + ImGui::GetStyle().ItemSpacing.x;
+    const float x = ImGui::GetCursorPosX() + width - actions;
+    ImGui::AlignTextToFramePadding();
+    text_ellipsized(name, std::max(30.0f, width - actions - 12));
+    wrapped_tooltip(desc.path);
+    ImGui::SameLine(x);
+    copy_button(app, "复制名称", name, "对象名称");
+    ImGui::SameLine();
+    copy_button(app, "复制路径", desc.path, "对象路径");
 }
 
 } // namespace
@@ -54,9 +40,7 @@ void draw_dataset_view(app::App &app, doc::FileSession &session) {
     const auto &view = session.dataset_view();
     const auto &desc = session.current_description();
     ImGui::PushID(("dsview|" + desc.path).c_str());
-    const std::string name = desc.path == "/" ? "/" : core::hdf5_basename(desc.path);
-    draw_object_header(app, session, "Dataset", accent_color(), name, core::ObjectKind::Dataset,
-                       desc);
+    draw_object_header(app, desc);
     if (!view || !view->info) {
         draw_state_box("##no_view", "无法显示 Dataset", "缺少 Dataset 视图状态。", error_color());
         ImGui::PopID();
@@ -72,6 +56,12 @@ void draw_dataset_view(app::App &app, doc::FileSession &session) {
         text_muted("（通过" + viewer::link_kind_label(desc.incoming_link_kind) + "访问）");
     }
     ImGui::Separator();
+
+    if (!app.show_preview) {
+        if (desc.num_attrs)
+            draw_attributes_section(app, session, desc.path, "属性", false);
+        if (ImGui::CollapsingHeader("类型与存储")) draw_dataset_metadata(info, {});
+    }
 
     // H04-5: independent Array viewer; never enters ordinary numeric paging /
     // curve / heatmap paths even when the base type is numeric.
@@ -147,11 +137,7 @@ void draw_dataset_view(app::App &app, doc::FileSession &session) {
 void draw_named_type_view(app::App &app, doc::FileSession &session) {
     const auto &desc = session.current_description();
     ImGui::PushID(("namedview|" + desc.path).c_str());
-    const std::string name = desc.path == "/" ? "/" : core::hdf5_basename(desc.path);
-    const ImVec4 color = is_dark_theme() ? ImVec4(0.72f, 0.56f, 0.94f, 1.0f)
-                                         : ImVec4(0.43f, 0.26f, 0.72f, 1.0f);
-    draw_object_header(app, session, "Named Datatype", color, name,
-                       core::ObjectKind::NamedDatatype, desc);
+    draw_object_header(app, desc);
     ImGui::TextColored(muted_color(), "%s · %s 个属性",
                        desc.named_type ? viewer::type_name_short(*desc.named_type).c_str()
                                        : "Named Datatype",
@@ -161,7 +147,7 @@ void draw_named_type_view(app::App &app, doc::FileSession &session) {
     ImGui::BeginChild("##named_type_scroll", ImVec2(0.0f, height));
     draw_named_type_property_content(desc);
     ImGui::Spacing();
-    draw_attributes_section(app, session, desc.path, "命名类型属性", true);
+    if (!app.show_preview && desc.num_attrs) draw_attributes_section(app, session, desc.path, "属性", true);
     ImGui::EndChild();
     ImGui::PopID();
 }

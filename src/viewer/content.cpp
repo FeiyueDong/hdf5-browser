@@ -363,6 +363,12 @@ ContentPlan plan_attribute_content(const core::AttributeInfo &info, bool explici
     const bool vlen = is_string && type.variable_length;
     const uint64_t elements = space.space_class == SpaceClass::Scalar ? 1 : space.element_count;
 
+    if (space.space_class == SpaceClass::Simple && space.rank > 2) {
+        return failure_plan(ContentPresentation::Property, ReadState::Unsupported,
+                            "高维属性数组（" + std::to_string(space.rank) + " 维，形状 " +
+                                shape_note(space) + "）仅展示元数据。");
+    }
+
     // Attribute reads are always full-value reads (H5Aread has no hyperslab
     // selection), so budget checks happen before any H5Aread call.
     const uint64_t max_elements = explicit_detail ? cfg.resource.attr_explicit_elements
@@ -419,11 +425,6 @@ ContentPlan plan_attribute_content(const core::AttributeInfo &info, bool explici
                                 format_count(bytes) + " 字节）超过单次可读上限（" +
                                 limit_text(max_elements) + " 元素 / " +
                                 limit_text(max_bytes) + " 字节）。");
-    }
-    if (space.space_class == SpaceClass::Simple && space.rank > 2) {
-        return failure_plan(ContentPresentation::Property, ReadState::Unsupported,
-                            "高维属性数组（" + std::to_string(space.rank) + " 维，形状 " +
-                                shape_note(space) + "）仅展示元数据。");
     }
 
     ContentPlan plan;
@@ -572,7 +573,7 @@ ObjectPreview make_value_preview(const core::TypeInfo &type, const core::SpaceIn
         preview.kind = PreviewKind::NumericArray;
         if (!full_selection) compact_text += " …";
         const auto truncated = truncate_with_ellipsis(single_line_text(compact_text),
-                                                      std::max<size_t>(config.display.list_text_chars, 160));
+                                                      config.display.list_text_chars);
         preview.text = truncated.text;
         preview.truncated = truncated.truncated || !full_selection;
         preview.has_full_value = full_selection;
@@ -610,7 +611,7 @@ ObjectPreview make_value_preview(const core::TypeInfo &type, const core::SpaceIn
     preview.kind = PreviewKind::StringArray;
     if (!full_selection) joined += " …";
     const auto truncated = truncate_with_ellipsis(single_line_text(joined),
-                                                  std::max<size_t>(config.display.list_text_chars, 160));
+                                                  config.display.list_text_chars);
     preview.text = truncated.text;
     preview.truncated = truncated.truncated || element_truncated || !full_selection;
     preview.has_full_value = full_selection;

@@ -262,10 +262,6 @@ public:
             result.error = "JSON 文本为空";
             return result;
         }
-        if (input_.size() > (512 * 1024)) {
-            result.error = "JSON 文本超过格式化大小上限";
-            return result;
-        }
         if (!utf8_is_valid(input_)) {
             result.error = "JSON 文本不是有效的 UTF-8";
             return result;
@@ -480,7 +476,7 @@ private:
 } // namespace
 
 JsonFormatResult format_json(std::string_view input, size_t max_input_bytes) {
-    if (input.size() > max_input_bytes) {
+    if (max_input_bytes != 0 && input.size() > max_input_bytes) {
         JsonFormatResult result;
         result.error = "JSON 文本超过格式化大小上限";
         return result;

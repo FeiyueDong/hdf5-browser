@@ -209,6 +209,21 @@ std::vector<const core::ObjectEntry *> filter_and_sort_entries(
     return result;
 }
 
+const std::vector<const core::ObjectEntry *> &GroupRows::get(
+    const std::shared_ptr<core::GroupListing> &listing, const std::string &filter,
+    GroupSortMode sort) {
+    if (!listing) {
+        rows_.clear();
+        listing_.reset();
+    } else if (listing_.lock() != listing || filter_ != filter || sort_ != sort) {
+        rows_ = filter_and_sort_entries(*listing, filter, sort);
+        listing_ = listing;
+        filter_ = filter;
+        sort_ = sort;
+    }
+    return rows_;
+}
+
 core::Result<std::unique_ptr<FileSession>> FileSession::open(
     const std::string &path, const viewer::AppSettings &settings) {
     std::string canonical = platform::canonical_file_path(path);
@@ -281,19 +296,9 @@ void FileSession::apply_settings(const viewer::AppSettings &settings) {
     }
     if (dataset_view_ && location_.kind == core::ObjectKind::Dataset) {
         revalidate_dataset_view(*dataset_view_, location_.path);
-        // Refresh the preview cache entry based on the newly revalidated view.
-        if (current_listing_) {
-            for (const auto &entry : current_listing_->entries) {
-                if (entry.path == location_.path &&
-                    entry.kind == core::ObjectKind::Dataset) {
-                    put_preview_cache(entry.path,
-                                      build_preview_for_entry(entry, true));
-                    break;
-                }
-            }
-        }
-        evict_dataset_views(location_.path);
     }
+    evict_dataset_views(location_.path);
+    trim_listing_cache();
 }
 
 bool FileSession::can_go_up() const {
@@ -305,17 +310,15 @@ void FileSession::put_listing_cache(const std::string &path,
     listing_cache_[path] = listing;
     listing_lru_.remove(path);
     listing_lru_.push_front(path);
+    trim_listing_cache();
+}
+
+void FileSession::trim_listing_cache() {
     const uint64_t listing_limit = settings_.resource.listing_cache_entries;
     while (listing_limit != 0 && listing_lru_.size() > listing_limit) {
-        auto victim = listing_lru_.end();
-        for (auto it = listing_lru_.rbegin(); it != listing_lru_.rend(); ++it) {
-            if (*it == location_.path || *it == "/") continue;
-            victim = std::prev(it.base());
-            break;
-        }
-        if (victim == listing_lru_.end()) break;
-        const std::string victim_path = *victim;
-        listing_lru_.erase(victim);
+        // The active listing and expanded nodes already own shared references.
+        const auto victim_path = listing_lru_.back();
+        listing_lru_.pop_back();
         listing_cache_.erase(victim_path);
     }
 }
@@ -364,7 +367,7 @@ void FileSession::evict_dataset_views(const std::string &protected_path) {
     while (view_limit != 0 && dataset_views_.size() > view_limit) {
         auto victim = dataset_view_lru_.end();
         for (auto it = dataset_view_lru_.rbegin(); it != dataset_view_lru_.rend(); ++it) {
-            if (*it == protected_path || *it == location_.path) continue;
+            if (*it == protected_path) continue;
             victim = std::prev(it.base());
             break;
         }
@@ -602,14 +605,8 @@ bool FileSession::navigate_to_path(const std::string &raw_path, std::string &err
     target.kind = desc.kind;
     target.name = normalized == "/" ? "/" : core::hdf5_basename(normalized);
 
-    if (desc.kind == core::ObjectKind::Group) {
-        std::string listing_error;
-        if (!load_listing(normalized, listing_error)) {
-            error = listing_error;
-            return false;
-        }
-    } else if (desc.kind != core::ObjectKind::Dataset &&
-               desc.kind != core::ObjectKind::NamedDatatype) {
+    if (desc.kind != core::ObjectKind::Group && desc.kind != core::ObjectKind::Dataset &&
+        desc.kind != core::ObjectKind::NamedDatatype) {
         error = "无法访问该对象类别：" + normalized;
         return false;
     }
@@ -644,7 +641,14 @@ bool FileSession::go_up(std::string &error) {
     if (!can_go_up()) return false;
     const std::string parent = core::hdf5_parent_path(location_.path);
     const std::string target = parent.empty() ? "/" : parent;
-    return navigate_to_path(target, error);
+    const std::string child = location_.path;
+    if (!navigate_to_path(target, error)) return false;
+    const core::ObjectEntry *entry = nullptr;
+    if (find_entry(child, entry)) {
+        selection_path_ = child;
+        history_[history_index_].selection_path = child;
+    }
+    return true;
 }
 
 void FileSession::invalidate_attribute_caches(const std::string &object_path) {
@@ -722,6 +726,7 @@ void FileSession::invalidate_group_refresh(const std::string &root) {
         if (!path_in_scope(item.first, root, true)) continue;
         item.second.loaded = false;
         item.second.listing.reset();
+        item.second.children = {};
         item.second.error.clear();
         if (item.first != root) item.second.expanded = false;
     }
@@ -1467,7 +1472,7 @@ viewer::HeatmapData FileSession::compute_heatmap_data(const std::string &path,
 
 bool FileSession::find_entry(const std::string &path, const core::ObjectEntry *&out) const {
     out = nullptr;
-    if (!current_listing_) return false;
+    if (path.empty() || !current_listing_) return false;
     for (const auto &entry : current_listing_->entries) {
         if (entry.path == path) {
             out = &entry;
@@ -1506,7 +1511,12 @@ void FileSession::clear_selection() {
 }
 
 void FileSession::set_filter(const std::string &filter) {
+    if (filter == filter_) return;
     filter_ = filter;
+    if (const auto *entry = selected_entry();
+        entry && ascii_lower(entry->name).find(ascii_lower(filter)) == std::string::npos) {
+        clear_selection();
+    }
     if (history_index_ < history_.size()) history_[history_index_].filter = filter;
 }
 
@@ -1733,7 +1743,7 @@ viewer::ObjectPreview FileSession::compute_dataset_preview(
     } else {
         estimate = plan.expected_elements * 1024;
     }
-    if (settings_.resource.list_vlen_alloc_bytes != 0) {
+    if (vlen && settings_.resource.list_vlen_alloc_bytes != 0) {
         estimate = std::min<uint64_t>(estimate, settings_.resource.list_vlen_alloc_bytes);
     }
 
@@ -1745,7 +1755,7 @@ viewer::ObjectPreview FileSession::compute_dataset_preview(
     if (!cached.result_ok) {
         preview = make_state_preview(PreviewKind::Error, "读取失败", cached.error, true);
     } else {
-        preview = make_value_preview(info->type, info->space, cached.read);
+        preview = make_value_preview(info->type, info->space, cached.read, settings_);
     }
     if (!on_demand) spend_auto_preview(cached.bytes);
     return preview;
@@ -1839,19 +1849,13 @@ viewer::ObjectPreview FileSession::preview_for_location(bool on_demand) {
     using namespace viewer;
     const std::string key = preview_cache_key(location_.path);
     if (location_.kind == core::ObjectKind::Group) {
-        const auto it = preview_cache_.find(key);
-        if (it != preview_cache_.end()) {
-            ++stats_.preview_cache_hits;
-            return it->second.preview;
-        }
-        ++stats_.preview_cache_misses;
+        // A list-row preview does not know the child count of the open group.
         ObjectPreview preview;
         preview.kind = PreviewKind::Group;
         preview.text = "Group";
         const uint64_t children = current_listing_ ? current_listing_->entries.size() : 0;
         const uint64_t attrs = current_listing_ ? current_listing_->num_attrs : 0;
         preview.detail = format_count(children) + " 个子项 · " + format_count(attrs) + " 个属性";
-        put_preview_cache(location_.path, preview);
         return preview;
     }
     if (location_.kind == core::ObjectKind::Dataset) {
@@ -1971,15 +1975,13 @@ viewer::ObjectPreview FileSession::attribute_preview(const std::string &object_p
     const ContentPlan plan = plan_attribute_content(attr, false, settings_);
     if (plan.pre_state != core::ReadState::Success) {
         ObjectPreview preview = make_state_preview(plan.pre_state, plan.note);
-        attribute_preview_cache_[key] = AttributePreviewCacheEntry{object_path, attr.name, preview};
-        return preview;
+        return store_preview(preview);
     }
     if (!plan.read_allowed) {
         ObjectPreview preview = make_state_preview(PreviewKind::Error, "无法读取属性",
                                                    plan.note.empty() ? "读取不可用" : plan.note,
                                                    true);
-        attribute_preview_cache_[key] = AttributePreviewCacheEntry{object_path, attr.name, preview};
-        return preview;
+        return store_preview(preview);
     }
 
     const core::TypeInfo *base_type = core::value_base_type(attr.type);
@@ -1995,14 +1997,10 @@ viewer::ObjectPreview FileSession::attribute_preview(const std::string &object_p
     if (!cached.result_ok) {
         preview = make_state_preview(PreviewKind::Error, "读取失败", cached.error, true);
     } else {
-        preview = make_value_preview(attr.type, attr.space, cached.read);
+        preview = make_value_preview(attr.type, attr.space, cached.read, settings_);
     }
     if (!on_demand) spend_auto_attribute(cached.bytes);
-    const uint64_t attr_preview_limit = settings_.resource.attribute_preview_cache_entries;
-    if (attr_preview_limit != 0 && attribute_preview_cache_.size() >= attr_preview_limit)
-        attribute_preview_cache_.clear();
-    attribute_preview_cache_[key] = AttributePreviewCacheEntry{object_path, attr.name, preview};
-    return preview;
+    return store_preview(preview);
 }
 
 // ---------------------------------------------------------------------------

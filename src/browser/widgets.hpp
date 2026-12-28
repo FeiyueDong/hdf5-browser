@@ -9,6 +9,14 @@
 
 namespace h5b::browser {
 
+// Keep one index column and page wide selections within ImGui's table limit.
+struct ColumnPage {
+    uint64_t first;
+    uint64_t end;
+    int table_columns() const { return static_cast<int>(end - first + 1); }
+};
+ColumnPage draw_column_page(uint64_t count, uint64_t offset = 0);
+
 void badge(const char *label, const ImVec4 &color);
 void kind_badge(core::ObjectKind kind, bool cycle, bool resolved);
 void text_muted(std::string_view text);

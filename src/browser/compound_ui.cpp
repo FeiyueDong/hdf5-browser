@@ -33,9 +33,9 @@ bool compound_state_equal(const viewer::CompoundViewState &a,
 void draw_compound_structure(const core::TypeInfo &type) {
     const size_t supported = viewer::compound_default_fields(type).size();
     const std::string header =
-        "完整成员结构与类型信息（" + std::to_string(type.members.size()) + " 成员，可读取 " +
-        std::to_string(supported) + "）###compound_structure";
-    if (!ImGui::CollapsingHeader(header.c_str(), ImGuiTreeNodeFlags_DefaultOpen)) return;
+        "字段结构（" + std::to_string(supported) + " / " +
+        std::to_string(type.members.size()) + " 可读）###compound_structure";
+    if (!ImGui::CollapsingHeader(header.c_str(), supported == 0 ? ImGuiTreeNodeFlags_DefaultOpen : 0)) return;
     if (type.size_known) {
         text_muted("Compound 类型大小：" + std::to_string(type.size) +
                    " 字节；不支持读取的成员仍完整保留在类型结构中。");
@@ -97,19 +97,14 @@ void draw_compound_structure(const core::TypeInfo &type) {
 }
 
 void draw_compound_field_controls(
-    app::App &app, app::CompoundUiDraft &draft, const core::TypeInfo &type,
+    app::CompoundUiDraft &draft, const core::TypeInfo &type,
     viewer::CompoundViewState &state,
     const std::function<bool(const viewer::CompoundViewState &, std::string &)> &apply) {
-    draw_section_header("字段选择与显示顺序");
-    size_t supported_count = 0;
-    for (const auto &member : type.members) {
-        if (member.type && core::analyze_compound_member(*member.type).readable) {
-            ++supported_count;
-        }
-    }
-    text_muted("已选 " + std::to_string(state.fields.size()) + " / 可读取 " +
-               std::to_string(supported_count) + " 个顶层成员；第一版读取字段 = 显示字段，"
-               "不支持成员不可选。");
+    const size_t supported = viewer::compound_default_fields(type).size();
+    if (!supported) return;
+    const auto title = "选择与排列字段（" + std::to_string(state.fields.size()) + " / " +
+                       std::to_string(supported) + "）###compound_fields";
+    if (!ImGui::CollapsingHeader(title.c_str())) return;
     auto run_apply = [&](const viewer::CompoundViewState &next) {
         std::string error;
         if (apply(next, error)) {
@@ -191,10 +186,10 @@ void draw_compound_field_controls(
     }
 
     ImGui::Spacing();
-    text_muted("当前字段显示顺序（可调整，不修改文件类型定义；顺序变化只影响界面，不重新读取 HDF5）：");
+    text_muted("显示顺序");
     if (state.fields.empty()) {
         draw_info_box("##compound_no_fields_order",
-                      "未选择任何字段：不发起内容读取，仍展示完整类型结构与 Shape。");
+                      "选择字段后显示记录。");
     } else {
         for (size_t i = 0; i < state.fields.size(); ++i) {
             ImGui::PushID(static_cast<int>(6000 + i));
@@ -217,124 +212,18 @@ void draw_compound_field_controls(
             ImGui::PopID();
         }
     }
-    (void)app;
 }
 
 void draw_compound_record_controls(
-    app::App &app, app::CompoundUiDraft &draft, doc::FileSession &session,
+    app::CompoundUiDraft &draft,
     const core::SpaceInfo &space, viewer::CompoundViewState &state,
     const std::function<bool(const viewer::CompoundViewState &, std::string &)> &apply) {
-    draw_section_header("记录范围与分页");
-    const viewer::Paged1DNav nav = viewer::compound_record_nav(space, state);
-    auto run_apply = [&](const viewer::CompoundViewState &next) {
-        std::string error;
-        if (apply(next, error)) {
-            state = next;
-            draft.error.clear();
-            fill_decimal_field(draft.start, state.record_start);
-        } else if (!error.empty()) {
-            draft.error = error;
-        }
-    };
-
-    ImGui::BeginDisabled(state.record_start == 0 || nav.total == 0);
-    if (ImGui::Button("首页##compound_home")) {
-        viewer::CompoundViewState next = state;
-        next.record_start = 0;
-        run_apply(next);
-    }
-    ImGui::EndDisabled();
-    ImGui::SameLine();
-    const bool nav_valid = nav.total > 0 && nav.page_size > 0 && nav.start < nav.total;
-    ImGui::BeginDisabled(!nav_valid || !nav.can_prev);
-    if (ImGui::Button("上一页##compound_prev")) {
-        viewer::CompoundViewState next = state;
-        next.record_start = viewer::compound_prev_start(nav);
-        run_apply(next);
-    }
-    ImGui::EndDisabled();
-    ImGui::SameLine();
-    ImGui::BeginDisabled(!nav_valid || !nav.can_next);
-    if (ImGui::Button("下一页##compound_next")) {
-        viewer::CompoundViewState next = state;
-        next.record_start = viewer::compound_next_start(nav);
-        run_apply(next);
-    }
-    ImGui::EndDisabled();
-    ImGui::SameLine();
-    const uint64_t last_start = viewer::compound_last_start(nav);
-    ImGui::BeginDisabled(nav.total == 0 || state.page_size == 0 || nav.start == last_start);
-    if (ImGui::Button("末页##compound_last")) {
-        viewer::CompoundViewState next = state;
-        next.record_start = last_start;
-        run_apply(next);
-    }
-    ImGui::EndDisabled();
-    ImGui::SameLine();
-    if (nav.total == 0 || nav.page_size == 0) {
-        text_muted("空数据");
-    } else if (nav.start >= nav.total) {
-        ImGui::TextColored(warning_color(), "第 — / %s 页（起始记录无效）",
-                           viewer::format_count(nav.page_count).c_str());
-    } else {
-        text_muted("第 " + viewer::format_count(nav.page_index + 1) + " / " +
-                   viewer::format_count(nav.page_count) + " 页");
-    }
-
-    std::vector<uint64_t> options = viewer::page_size_options();
-    if (state.page_size != 0 &&
-        std::find(options.begin(), options.end(), state.page_size) == options.end()) {
-        options.push_back(state.page_size);
-        std::sort(options.begin(), options.end());
-    }
-    std::vector<std::string> option_text;
-    option_text.reserve(options.size());
-    size_t current = 0;
-    for (size_t i = 0; i < options.size(); ++i) {
-        option_text.push_back(std::to_string(options[i]));
-        if (options[i] == state.page_size) current = i;
-    }
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted("每页记录数");
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(92.0f);
-    if (ImGui::BeginCombo("##compound_page_size", option_text[current].c_str())) {
-        for (size_t i = 0; i < options.size(); ++i) {
-            const bool selected = options[i] == state.page_size;
-            if (ImGui::Selectable(option_text[i].c_str(), selected)) {
-                viewer::CompoundViewState next = state;
-                next.page_size = options[i];
-                run_apply(next);
-            }
-            if (selected) ImGui::SetItemDefaultFocus();
-        }
-        ImGui::EndCombo();
-    }
-    ImGui::SameLine();
-    text_muted("共 " + viewer::format_count(nav.total) + " 条记录");
-
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted("起始记录（0 开始）");
-    ImGui::SameLine();
-    bool commit_start = false;
-    ImGui::SetNextItemWidth(120.0f);
-    if (ImGui::InputText("##compound_start_input", draft.start.data(), draft.start.size(),
-                         ImGuiInputTextFlags_EnterReturnsTrue |
-                             ImGuiInputTextFlags_AutoSelectAll)) {
-        commit_start = true;
-    }
-    ImGui::SameLine();
-    if (ImGui::Button("跳转##compound_jump")) commit_start = true;
-    if (commit_start) {
-        uint64_t start = 0;
-        std::string error;
-        if (!parse_decimal_field(draft.start, "起始记录", start, error)) {
-            draft.error = error;
-        } else {
-            viewer::CompoundViewState next = state;
-            next.record_start = start;
-            run_apply(next);
-        }
+    const auto nav = viewer::compound_record_nav(space, state);
+    auto next = state;
+    if (draw_paging(nav, draft.start, next.record_start, next.page_size, draft.error) &&
+        apply(next, draft.error)) {
+        state = next;
+        draft.selected_record = 0;
     }
     if (!draft.error.empty()) {
         ImGui::PushStyleColor(ImGuiCol_Text, error_color());
@@ -343,8 +232,6 @@ void draw_compound_record_controls(
         ImGui::PopTextWrapPos();
         ImGui::PopStyleColor();
     }
-    (void)app;
-    (void)session;
 }
 
 void draw_compound_fields_detail(app::App &app, const core::CompoundRead &read,
@@ -432,14 +319,8 @@ void draw_compound_read_body(app::App &app, app::CompoundUiDraft &draft,
 
     const uint64_t rows = read.count;
     const uint64_t end = read.start + rows;
-    const bool full = read.start == 0 && rows == total_records;
-    ImGui::TextColored(muted_color(),
-                       "当前记录 [%s, %s) · 显示 %s 条 / 共 %s 条%s",
-                       viewer::format_count(read.start).c_str(),
-                       viewer::format_count(end).c_str(),
-                       viewer::format_count(rows).c_str(),
-                       viewer::format_count(total_records).c_str(),
-                       full ? "（完整 Dataset/属性）" : "（当前页）");
+    text_muted("记录 " + viewer::format_count(read.start) + "–" +
+               viewer::format_count(end - 1) + " / 共 " + viewer::format_count(total_records) + " 条");
     if (ImGui::Button("复制当前页 TSV##compound_copy_page")) {
         app.copy_text(viewer::compound_rows_tsv(read, display_fields, read.start),
                       "当前表格 " + viewer::format_count(rows) + " 条记录（TSV，" +
@@ -460,19 +341,16 @@ void draw_compound_read_body(app::App &app, app::CompoundUiDraft &draft,
     if (draft.selected_record >= rows) draft.selected_record = rows > 0 ? rows - 1 : 0;
     size_t selected = draft.selected_record;
 
-    if (ImGui::BeginTable("##compound_record_table",
-                          static_cast<int>(display_fields.size() + 1),
+    const auto columns = draw_column_page(display_fields.size());
+    if (ImGui::BeginTable("##compound_record_table", columns.table_columns(),
                           ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_BordersInnerH |
                               ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY |
                               ImGuiTableFlags_ScrollX | ImGuiTableFlags_Resizable,
                           ImVec2(0.0f, table_height))) {
         ImGui::TableSetupScrollFreeze(1, 1);
         ImGui::TableSetupColumn("索引", ImGuiTableColumnFlags_WidthFixed, 96.0f);
-        for (const std::string &name : display_fields) {
-            const auto *field = find_read_field(read, name);
-            std::string label = name;
-            if (field) label += "###col_" + name;
-            ImGui::TableSetupColumn(label.c_str(), ImGuiTableColumnFlags_WidthFixed, 150.0f);
+        for (size_t col = columns.first; col < columns.end; ++col) {
+            ImGui::TableSetupColumn(display_fields[col].c_str(), ImGuiTableColumnFlags_WidthFixed, 150.0f);
         }
         ImGui::TableHeadersRow();
         ImGuiListClipper clipper;
@@ -497,8 +375,9 @@ void draw_compound_read_body(app::App &app, app::CompoundUiDraft &draft,
                 ImGui::SetCursorPosX(row_start_x);
                 ImGui::TextUnformatted(std::to_string(read.start + row).c_str());
 
-                for (const std::string &name : display_fields) {
-                    ImGui::TableNextColumn();
+                for (size_t col = columns.first; col < columns.end; ++col) {
+                    if (!ImGui::TableNextColumn()) continue;
+                    const auto &name = display_fields[col];
                     const auto *field = find_read_field(read, name);
                     std::string display;
                     if (field && row < field->data.size()) {
@@ -537,8 +416,6 @@ void draw_compound_read_body(app::App &app, app::CompoundUiDraft &draft,
     const uint64_t record_index = read.start + static_cast<uint64_t>(selected);
     ImGui::TextColored(accent_color(), "记录详情：索引 %s",
                        std::to_string(record_index).c_str());
-    ImGui::SameLine();
-    text_muted("（复用当前读取缓存，不另行读取）");
     ImGui::Separator();
     draw_compound_fields_detail(app, read, display_fields, selected, true);
     ImGui::EndChild();
@@ -626,20 +503,19 @@ void draw_compound_dataset_view(app::App &app, doc::FileSession &session) {
         return;
     }
 
-    draw_compound_field_controls(app, app.compound_draft, info.type, state, apply_state);
+    draw_compound_field_controls(app.compound_draft, info.type, state, apply_state);
     if (!info.space.is_scalar()) {
         ImGui::Spacing();
-        draw_compound_record_controls(app, app.compound_draft, session, info.space, state,
+        draw_compound_record_controls(app.compound_draft, info.space, state,
                                       apply_state);
     }
 
-    draw_section_header("Compound 记录内容");
     const viewer::CompoundPlan &plan =
         session.dataset_view() ? session.dataset_view()->compound_plan : view_ptr->compound_plan;
     draw_plan_or_content_state(plan);
     if (plan.state == ReadState::Success && plan.read_allowed) {
         const auto &fresh = session.dataset_view();
-        const core::CompoundRead read = fresh ? fresh->compound_read : view_ptr->compound_read;
+        const core::CompoundRead &read = fresh ? fresh->compound_read : view_ptr->compound_read;
         const std::string read_error = fresh ? fresh->error : view_ptr->error;
         if (!read_error.empty()) {
             draw_state_box("##compound_read_error", "读取失败", read_error, error_color());
@@ -686,8 +562,7 @@ void draw_compound_attribute_content(app::App &app, doc::FileSession &session,
         return;
     }
 
-    draw_compound_field_controls(app, app.compound_draft, attr.type, state, apply_state);
-    draw_section_header("Compound 属性内容");
+    draw_compound_field_controls(app.compound_draft, attr.type, state, apply_state);
     const viewer::CompoundPlan plan =
         viewer::plan_compound_attribute(attr, state, true, session.settings());
     draw_plan_or_content_state(plan);

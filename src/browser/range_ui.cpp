@@ -64,51 +64,42 @@ bool apply_draft_text_inputs(app::App &app, doc::FileSession &session,
     std::string error;
     RangeViewState requested = view.range;
     const core::SpaceInfo &space = view.info->space;
-    if (view.range.kind == RangeViewKind::Page1D) {
-        uint64_t start = 0;
-        if (!parse_decimal_field(app.range_draft.start_1d, "起始索引", start, error)) {
-            app.range_draft.error = error;
-            return false;
-        }
-        requested.start = start;
-    } else {
-        uint64_t row_start = 0;
-        uint64_t row_count = 0;
-        uint64_t col_start = 0;
-        uint64_t col_count = 0;
-        if (!parse_decimal_field(app.range_draft.row_start, "行起始索引", row_start, error) ||
-            !parse_decimal_field(app.range_draft.row_count, "读取行数", row_count, error) ||
-            !parse_decimal_field(app.range_draft.col_start, "列起始索引", col_start, error) ||
-            !parse_decimal_field(app.range_draft.col_count, "读取列数", col_count, error)) {
-            app.range_draft.error = error;
-            return false;
-        }
-        requested.row_start = row_start;
-        requested.row_count = row_count;
-        requested.col_start = col_start;
-        requested.col_count = col_count;
+    uint64_t row_start = 0;
+    uint64_t row_count = 0;
+    uint64_t col_start = 0;
+    uint64_t col_count = 0;
+    if (!parse_decimal_field(app.range_draft.row_start, "行起始索引", row_start, error) ||
+        !parse_decimal_field(app.range_draft.row_count, "读取行数", row_count, error) ||
+        !parse_decimal_field(app.range_draft.col_start, "列起始索引", col_start, error) ||
+        !parse_decimal_field(app.range_draft.col_count, "读取列数", col_count, error)) {
+        app.range_draft.error = error;
+        return false;
+    }
+    requested.row_start = row_start;
+    requested.row_count = row_count;
+    requested.col_start = col_start;
+    requested.col_count = col_count;
 
-        if (view.range.kind == RangeViewKind::SliceND &&
-            space.dims.size() == static_cast<size_t>(view.range.rank)) {
-            const int rank = view.range.rank;
-            if (requested.fixed.size() != static_cast<size_t>(rank)) {
-                requested.fixed.assign(static_cast<size_t>(rank), 0);
+    if (view.range.kind == RangeViewKind::SliceND &&
+        space.dims.size() == static_cast<size_t>(view.range.rank)) {
+        const int rank = view.range.rank;
+        if (requested.fixed.size() != static_cast<size_t>(rank)) {
+            requested.fixed.assign(static_cast<size_t>(rank), 0);
+        }
+        for (int i = 0; i < rank; ++i) {
+            if (i == view.range.x_axis || i == view.range.y_axis) continue;
+            if (static_cast<size_t>(i) >= app.range_draft.fixed.size()) {
+                app.range_draft.error = "固定索引输入状态不完整。";
+                return false;
             }
-            for (int i = 0; i < rank; ++i) {
-                if (i == view.range.x_axis || i == view.range.y_axis) continue;
-                if (static_cast<size_t>(i) >= app.range_draft.fixed.size()) {
-                    app.range_draft.error = "固定索引输入状态不完整。";
-                    return false;
-                }
-                uint64_t value = 0;
-                const std::string label = "维度 " + std::to_string(i) + " 固定索引";
-                if (!parse_decimal_field(app.range_draft.fixed[static_cast<size_t>(i)], label, value,
-                                 error)) {
-                    app.range_draft.error = error;
-                    return false;
-                }
-                requested.fixed[static_cast<size_t>(i)] = value;
+            uint64_t value = 0;
+            const std::string label = "维度 " + std::to_string(i) + " 固定索引";
+            if (!parse_decimal_field(app.range_draft.fixed[static_cast<size_t>(i)], label, value,
+                             error)) {
+                app.range_draft.error = error;
+                return false;
             }
+            requested.fixed[static_cast<size_t>(i)] = value;
         }
     }
     return apply_requested(app, session, view, requested);
@@ -123,160 +114,15 @@ void draw_range_error(app::App &app) {
     ImGui::PopStyleColor();
 }
 
-void draw_wrapped_muted(const std::string &text, const ImVec4 &color) {
-    ImGui::PushStyleColor(ImGuiCol_Text, color);
-    ImGui::PushTextWrapPos(0.0f);
-    ImGui::TextUnformatted(text.c_str());
-    ImGui::PopTextWrapPos();
-    ImGui::PopStyleColor();
-}
-
-void draw_common_head(const core::DatasetInfo &info) {
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextColored(accent_color(), "范围浏览");
-    ImGui::SameLine();
-    text_muted("原始 Shape：" + core::format_shape_text(info.space) + " · " +
-               viewer::type_name_short(info.type));
-}
-
 void draw_page_controls(app::App &app, doc::FileSession &session,
                         doc::DatasetViewState &view) {
-    const auto &space = view.info->space;
-    const RangeViewState &applied = view.range;
-    const viewer::Paged1DNav nav = viewer::paged_1d_nav(space, applied);
-    bool commit_requested = false;
-    std::optional<RangeViewState> pending;
-
-    draw_common_head(*view.info);
-
-    // Row: page navigation buttons + page number.
-    ImGui::BeginDisabled(applied.start == 0 || nav.total == 0);
-    if (ImGui::Button("首页##range_home")) {
-        RangeViewState requested = applied;
-        requested.start = 0;
-        pending = requested;
-    }
-    ImGui::EndDisabled();
-    ImGui::SameLine();
-    const bool nav_state_valid = nav.total > 0 && nav.page_size > 0 && nav.start < nav.total;
-    ImGui::BeginDisabled(!nav_state_valid || !nav.can_prev);
-    if (ImGui::Button("上一页##range_prev")) {
-        RangeViewState requested = applied;
-        requested.start = viewer::paged_prev_start(nav);
-        pending = requested;
-    }
-    ImGui::EndDisabled();
-    ImGui::SameLine();
-    ImGui::BeginDisabled(!nav_state_valid || !nav.can_next);
-    if (ImGui::Button("下一页##range_next")) {
-        RangeViewState requested = applied;
-        requested.start = viewer::paged_next_start(nav);
-        pending = requested;
-    }
-    ImGui::EndDisabled();
-    ImGui::SameLine();
-    const uint64_t last_start = viewer::paged_last_start(nav);
-    ImGui::BeginDisabled(nav.total == 0 || applied.page_size == 0 ||
-                         applied.start == last_start);
-    if (ImGui::Button("末页##range_last")) {
-        RangeViewState requested = applied;
-        requested.start = last_start;
-        pending = requested;
-    }
-    ImGui::EndDisabled();
-    ImGui::SameLine();
-    if (nav.total == 0 || nav.page_size == 0) {
-        text_muted("空数据");
-    } else if (nav.start >= nav.total) {
-        ImGui::TextColored(warning_color(), "第 — / %s 页（起始索引无效）",
-                           viewer::format_count(nav.page_count).c_str());
-    } else {
-        text_muted("第 " + viewer::format_count(nav.page_index + 1) + " / " +
-                   viewer::format_count(nav.page_count) + " 页");
-    }
-
-    // Row: page size selection + totals.
-    std::vector<uint64_t> options = viewer::page_size_options();
-    if (applied.page_size != 0 &&
-        std::find(options.begin(), options.end(), applied.page_size) == options.end()) {
-        options.push_back(applied.page_size);
-        std::sort(options.begin(), options.end());
-    }
-    std::vector<std::string> option_text;
-    option_text.reserve(options.size());
-    size_t current_option = 0;
-    for (size_t i = 0; i < options.size(); ++i) {
-        option_text.push_back(std::to_string(options[i]));
-        if (options[i] == applied.page_size) current_option = i;
-    }
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted("每页元素数");
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(92.0f);
-    if (ImGui::BeginCombo("##range_page_size", option_text[current_option].c_str())) {
-        for (size_t i = 0; i < options.size(); ++i) {
-            const bool selected = options[i] == applied.page_size;
-            if (ImGui::Selectable(option_text[i].c_str(), selected)) {
-                RangeViewState requested = applied;
-                requested.page_size = options[i];
-                pending = requested;
-            }
-            if (selected) ImGui::SetItemDefaultFocus();
-        }
-        ImGui::EndCombo();
-    }
-    if (ImGui::IsItemHovered()) {
-        wrapped_tooltip("修改每页元素数后按同一逻辑起始索引重新计算当前页；不会清空其他 Dataset 缓存。",
-                        360.0f);
-    }
-    ImGui::SameLine();
-    text_muted("共 " + viewer::format_count(nav.total) + " 个元素");
-
-    // Row: jump to start index + apply.
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted("起始索引（0 开始）");
-    ImGui::SameLine();
-    ImGui::PushID("start_1d");
-    ImGui::SetNextItemWidth(120.0f);
-    if (ImGui::InputText("##range_start_1d", app.range_draft.start_1d.data(),
-                         app.range_draft.start_1d.size(),
-                         ImGuiInputTextFlags_EnterReturnsTrue |
-                             ImGuiInputTextFlags_AutoSelectAll)) {
-        commit_requested = true;
-    }
-    if (ImGui::IsItemHovered()) {
-        wrapped_tooltip("输入目标起始索引（0 至 总元素数-1）；按 Enter 或点击“跳转”后才会读取。",
-                        360.0f);
-    }
-    ImGui::PopID();
-    ImGui::SameLine();
-    if (ImGui::Button("跳转##range_jump")) commit_requested = true;
-    ImGui::SameLine();
-    if (ImGui::Button("应用##range_apply_1d")) commit_requested = true;
-
-    // Row: current range summary.
-    if (nav.total == 0) {
-        text_muted("空 Dataset，不执行读取");
-    } else if (view.plan.pre_state == core::ReadState::Success && nav.count > 0) {
-        const uint64_t start = nav.start;
-        const uint64_t end = start + nav.count;
-        draw_wrapped_muted("当前范围 [" + viewer::format_count(start) + ", " +
-                               viewer::format_count(end) + ") · 显示 " +
-                               viewer::format_count(nav.count) + " 个元素 / 共 " +
-                               viewer::format_count(nav.total) + " 个元素",
-                           muted_color());
-    } else {
-        draw_wrapped_muted("数据集共 " + viewer::format_count(nav.total) +
-                               " 个元素；当前请求尚未读取，请查看下方提示并调整范围。",
-                           warning_color());
+    const auto nav = viewer::paged_1d_nav(view.info->space, view.range);
+    auto next = view.range;
+    if (draw_paging(nav, app.range_draft.start_1d, next.start, next.page_size,
+                    app.range_draft.error)) {
+        apply_requested(app, session, view, next);
     }
     draw_range_error(app);
-
-    if (pending) {
-        (void)apply_requested(app, session, view, *pending);
-    } else if (commit_requested) {
-        (void)apply_draft_text_inputs(app, session, view);
-    }
 }
 
 void draw_axis_controls(app::App &app, const doc::DatasetViewState &view,
@@ -302,7 +148,7 @@ void draw_axis_controls(app::App &app, const doc::DatasetViewState &view,
         }
         RangeViewState requested = view.range;
         std::string error;
-        if (!viewer::update_slice_axes(requested, space, new_x, new_y, error)) {
+        if (!viewer::update_slice_axes(requested, space, new_x, new_y, error, app.settings)) {
             app.range_draft.error = error;
             return;
         }
@@ -399,12 +245,7 @@ void draw_window_controls(app::App &app, doc::FileSession &session,
     bool commit_requested = false;
     std::optional<RangeViewState> pending;
 
-    draw_common_head(info);
-    if (is_slice) {
-        draw_axis_controls(app, view, pending, commit_requested);
-    } else {
-        text_muted("二维矩阵：第一维为行、第二维为列；范围为半开区间 [start, start+count)。");
-    }
+    if (is_slice) draw_axis_controls(app, view, pending, commit_requested);
 
     // Row: row start / row count (Enter applies too).
     ImGui::AlignTextToFramePadding();
@@ -432,6 +273,7 @@ void draw_window_controls(app::App &app, doc::FileSession &session,
     }
     ImGui::PopID();
 
+    if (ImGui::GetContentRegionAvail().x > 660.0f) ImGui::SameLine(0, 20);
     // Row: col start / col count + apply.
     ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted("列起始");
@@ -457,8 +299,8 @@ void draw_window_controls(app::App &app, doc::FileSession &session,
         commit_requested = true;
     }
     ImGui::PopID();
-    ImGui::SameLine();
-    if (ImGui::Button("应用范围##range_apply_window")) commit_requested = true;
+    if (ImGui::GetContentRegionAvail().x > 320.0f) ImGui::SameLine();
+    if (ImGui::Button("应用##range_apply_window")) commit_requested = true;
     if (ImGui::IsItemHovered()) {
         wrapped_tooltip("按以上行列范围读取局部矩阵；输入只在按 Enter 或点击后生效。", 340.0f);
     }
@@ -522,45 +364,6 @@ void draw_window_controls(app::App &app, doc::FileSession &session,
         wrapped_tooltip("向右移动一个列窗口（列数保持不变）");
     }
 
-    // Resolved range summary.
-    if (view.plan.pre_state == core::ReadState::Success) {
-        const auto &window = view.plan.window;
-        const uint64_t r0 = window.row_start;
-        const uint64_t r1 = r0 + window.row_count;
-        const uint64_t c0 = window.col_start;
-        const uint64_t c1 = c0 + window.col_count;
-        std::string text;
-        if (is_slice) {
-            text = "切片：横轴 Axis " + std::to_string(window.x_axis) + "（列），纵轴 Axis " +
-                   std::to_string(window.y_axis) + "（行）";
-            std::string fixed_text;
-            for (int i = 0; i < window.rank; ++i) {
-                if (i == window.x_axis || i == window.y_axis) continue;
-                if (!fixed_text.empty()) fixed_text += "，";
-                const uint64_t value =
-                    static_cast<size_t>(i) < view.range.fixed.size()
-                        ? view.range.fixed[static_cast<size_t>(i)]
-                        : 0;
-                fixed_text += "Axis " + std::to_string(i) + " = " +
-                              viewer::format_count(value);
-            }
-            if (!fixed_text.empty()) text += " · 固定：" + fixed_text;
-            text += " · ";
-        }
-        text += "行 [" + viewer::format_count(r0) + ", " + viewer::format_count(r1) + ") / 共 " +
-                viewer::format_count(window.total_rows) + " 行，列 [" +
-                viewer::format_count(c0) + ", " + viewer::format_count(c1) + ") / 共 " +
-                viewer::format_count(window.total_cols) + " 列 · 显示 " +
-                viewer::format_count(window.row_count) + " × " +
-                viewer::format_count(window.col_count) + " = " +
-                viewer::format_count(view.plan.expected_elements) + " 个元素";
-        draw_wrapped_muted(text, muted_color());
-    } else {
-        draw_wrapped_muted("原始维度：行维度共 " + viewer::format_count(total_rows) +
-                               "，列维度共 " + viewer::format_count(total_cols) +
-                               "；当前请求尚未读取数据（见下方提示）。",
-                           warning_color());
-    }
     draw_range_error(app);
 
     if (pending) {
@@ -571,6 +374,69 @@ void draw_window_controls(app::App &app, doc::FileSession &session,
 }
 
 } // namespace
+
+bool draw_paging(const viewer::Paged1DNav &nav,
+                 std::array<char, app::RangeUiDraft::kFieldSize> &start_field,
+                 uint64_t &start, uint64_t &page_size, std::string &error) {
+    bool changed = false;
+    auto move = [&](const char *label, bool enabled, uint64_t target) {
+        ImGui::BeginDisabled(!enabled);
+        if (ImGui::Button(label)) {
+            start = target;
+            changed = true;
+        }
+        ImGui::EndDisabled();
+    };
+    const bool valid = nav.start < nav.total && nav.page_size != 0;
+    const auto last = viewer::paged_last_start(nav);
+    move("首页", nav.start && nav.total, 0);
+    ImGui::SameLine();
+    move("上一页", valid && nav.can_prev, viewer::paged_prev_start(nav));
+    ImGui::SameLine();
+    move("下一页", valid && nav.can_next, viewer::paged_next_start(nav));
+    ImGui::SameLine();
+    move("末页", nav.total && nav.start != last, last);
+    ImGui::SameLine();
+    text_muted((valid ? viewer::format_count(nav.page_index + 1) : "—") + " / " +
+               viewer::format_count(nav.page_count) + " 页");
+
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted("每页");
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(88);
+    if (ImGui::BeginCombo("##page_size", std::to_string(nav.page_size).c_str())) {
+        auto options = viewer::page_size_options();
+        if (nav.page_size && std::find(options.begin(), options.end(), nav.page_size) == options.end()) {
+            options.push_back(nav.page_size);
+            std::sort(options.begin(), options.end());
+        }
+        for (auto size : options) {
+            if (ImGui::Selectable(std::to_string(size).c_str(), size == nav.page_size)) {
+                page_size = size;
+                changed = true;
+            }
+            if (size == nav.page_size) ImGui::SetItemDefaultFocus();
+        }
+        ImGui::EndCombo();
+    }
+    if (ImGui::GetContentRegionAvail().x > 370) ImGui::SameLine();
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted("起始索引");
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(100);
+    const bool entered = ImGui::InputText("##page_start", start_field.data(), start_field.size(),
+                                          ImGuiInputTextFlags_EnterReturnsTrue |
+                                          ImGuiInputTextFlags_AutoSelectAll);
+    wrapped_tooltip("从 0 开始，按 Enter 跳转。");
+    ImGui::SameLine();
+    if (ImGui::Button("跳转") || entered)
+        changed = parse_decimal_field(start_field, "起始索引", start, error);
+    if (changed) {
+        fill_decimal_field(start_field, start);
+        error.clear();
+    }
+    return changed;
+}
 
 void fill_decimal_field(std::array<char, app::RangeUiDraft::kFieldSize> &field, uint64_t value) {
     field.fill('\0');
@@ -613,6 +479,8 @@ void draw_dataset_range_controls(app::App &app, doc::FileSession &session) {
     if (view.range.kind == RangeViewKind::None) return;
     sync_range_draft(app, session, view);
 
+    const bool heatmap = view.view_mode == viewer::DatasetViewMode::Heatmap;
+    if (heatmap && !ImGui::CollapsingHeader("调整行列范围与切片###heatmap_window")) return;
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 6.0f));
     ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
     if (ImGui::BeginChild("##range_controls", ImVec2(0.0f, 0.0f),

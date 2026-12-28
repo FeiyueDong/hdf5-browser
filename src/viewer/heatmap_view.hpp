@@ -127,6 +127,14 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+// Remainder bins cover one extra source cell. Rendering must switch its
+// texture scale at the same boundary used for aggregation and picking.
+struct HeatmapAxisSplit {
+    uint64_t source;
+    uint64_t display;
+};
+HeatmapAxisSplit heatmap_axis_split(uint64_t source_count, uint64_t display_count);
+
 struct HeatmapCellSample {
     bool valid = false;
     uint64_t source_row = 0;

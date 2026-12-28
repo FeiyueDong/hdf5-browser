@@ -31,8 +31,7 @@ ImVec4 read_state_color(ReadState state) {
 }
 
 void draw_array_type_panel(const core::TypeInfo &type) {
-    if (!ImGui::CollapsingHeader("Array 类型信息###array_type_info",
-                                 ImGuiTreeNodeFlags_DefaultOpen))
+    if (!ImGui::CollapsingHeader("数组类型详情###array_type_info"))
         return;
     uint64_t vpe = 0;
     const bool valid = core::array_values_per_element(type, vpe);
@@ -79,8 +78,6 @@ void draw_array_detail_panel(app::App &app, const core::TypeInfo &type,
     if (ImGui::IsItemHovered()) {
         wrapped_tooltip("按 C 顺序复制完整 Array 内容（包含全部基础元素，不使用表格截断摘要）。");
     }
-    ImGui::SameLine();
-    text_muted("完整复制包含全部基础元素；界面详情仅为有界预览。");
 }
 
 void draw_array_table(app::App &app, app::ArrayUiDraft &draft, const core::TypeInfo &type,
@@ -108,11 +105,8 @@ void draw_array_table(app::App &app, app::ArrayUiDraft &draft, const core::TypeI
     size_t selected = draft.selected_record;
     const uint64_t end = first_record + rows;
 
-    ImGui::TextColored(muted_color(),
-                       "当前记录 [%s, %s) · 显示 %s 条 / 共 %s 条（每行一个 Array 元素）",
-                       viewer::format_count(first_record).c_str(),
-                       viewer::format_count(end).c_str(), viewer::format_count(rows).c_str(),
-                       viewer::format_count(total_records).c_str());
+    text_muted("记录 " + viewer::format_count(first_record) + "–" +
+               viewer::format_count(end - 1) + " / 共 " + viewer::format_count(total_records) + " 条");
     if (ImGui::Button("复制当前页 TSV##array_copy_tsv")) {
         app.copy_text(viewer::array_rows_tsv(type, read.data, first_record, rows),
                       "当前表格 " + viewer::format_count(rows) + " 条 Array 记录（TSV，" +
@@ -185,8 +179,6 @@ void draw_array_table(app::App &app, app::ArrayUiDraft &draft, const core::TypeI
     const uint64_t selected_index = first_record + static_cast<uint64_t>(selected);
     ImGui::TextColored(accent_color(), "选中元素详情：索引 %s",
                        std::to_string(selected_index).c_str());
-    ImGui::SameLine();
-    text_muted("（复用当前读取缓存，不另行读取）");
     ImGui::Separator();
     uint64_t selected_base64 = 0;
     if (!core::value_flat_index(type, static_cast<uint64_t>(selected), 0, selected_base64)) {
@@ -195,123 +187,18 @@ void draw_array_table(app::App &app, app::ArrayUiDraft &draft, const core::TypeI
     draw_array_detail_panel(app, type, read.data, static_cast<size_t>(selected_base64),
                             copy_context + " 记录 " + std::to_string(selected_index));
     ImGui::Spacing();
-    (void)total_records;
 }
 
 void draw_array_record_controls(
-    app::App &app, app::ArrayUiDraft &draft, doc::FileSession &session,
+    app::ArrayUiDraft &draft,
     const core::SpaceInfo &space, viewer::ArrayViewState &state,
     const std::function<bool(const viewer::ArrayViewState &, std::string &)> &apply) {
-    draw_section_header("记录范围与分页");
-    const viewer::Paged1DNav nav = viewer::array_record_nav(space, state);
-    auto run_apply = [&](const viewer::ArrayViewState &next) {
-        std::string error;
-        if (apply(next, error)) {
-            state = next;
-            draft.error.clear();
-            fill_decimal_field(draft.start, state.record_start);
-        } else if (!error.empty()) {
-            draft.error = error;
-        }
-    };
-    ImGui::BeginDisabled(state.record_start == 0 || nav.total == 0);
-    if (ImGui::Button("首页##array_home")) {
-        viewer::ArrayViewState next = state;
-        next.record_start = 0;
-        run_apply(next);
-    }
-    ImGui::EndDisabled();
-    ImGui::SameLine();
-    const bool nav_valid = nav.total > 0 && nav.page_size > 0 && nav.start < nav.total;
-    ImGui::BeginDisabled(!nav_valid || !nav.can_prev);
-    if (ImGui::Button("上一页##array_prev")) {
-        viewer::ArrayViewState next = state;
-        next.record_start = viewer::array_prev_start(nav);
-        run_apply(next);
-    }
-    ImGui::EndDisabled();
-    ImGui::SameLine();
-    ImGui::BeginDisabled(!nav_valid || !nav.can_next);
-    if (ImGui::Button("下一页##array_next")) {
-        viewer::ArrayViewState next = state;
-        next.record_start = viewer::array_next_start(nav);
-        run_apply(next);
-    }
-    ImGui::EndDisabled();
-    ImGui::SameLine();
-    const uint64_t last_start = viewer::array_last_start(nav);
-    ImGui::BeginDisabled(nav.total == 0 || state.page_size == 0 || nav.start == last_start);
-    if (ImGui::Button("末页##array_last")) {
-        viewer::ArrayViewState next = state;
-        next.record_start = last_start;
-        run_apply(next);
-    }
-    ImGui::EndDisabled();
-    ImGui::SameLine();
-    if (nav.total == 0 || nav.page_size == 0) {
-        text_muted("空数据");
-    } else if (nav.start >= nav.total) {
-        ImGui::TextColored(warning_color(), "第 — / %s 页（起始记录无效）",
-                           viewer::format_count(nav.page_count).c_str());
-    } else {
-        text_muted("第 " + viewer::format_count(nav.page_index + 1) + " / " +
-                   viewer::format_count(nav.page_count) + " 页");
-    }
-
-    std::vector<uint64_t> options = viewer::page_size_options();
-    if (state.page_size != 0 &&
-        std::find(options.begin(), options.end(), state.page_size) == options.end()) {
-        options.push_back(state.page_size);
-        std::sort(options.begin(), options.end());
-    }
-    std::vector<std::string> option_text;
-    option_text.reserve(options.size());
-    size_t current = 0;
-    for (size_t i = 0; i < options.size(); ++i) {
-        option_text.push_back(std::to_string(options[i]));
-        if (options[i] == state.page_size) current = i;
-    }
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted("每页 Array 记录数");
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(92.0f);
-    if (ImGui::BeginCombo("##array_page_size", option_text[current].c_str())) {
-        for (size_t i = 0; i < options.size(); ++i) {
-            const bool selected = options[i] == state.page_size;
-            if (ImGui::Selectable(option_text[i].c_str(), selected)) {
-                viewer::ArrayViewState next = state;
-                next.page_size = options[i];
-                run_apply(next);
-            }
-            if (selected) ImGui::SetItemDefaultFocus();
-        }
-        ImGui::EndCombo();
-    }
-    ImGui::SameLine();
-    text_muted("共 " + viewer::format_count(nav.total) + " 个外部元素");
-
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted("起始记录（0 开始）");
-    ImGui::SameLine();
-    bool commit_start = false;
-    ImGui::SetNextItemWidth(120.0f);
-    if (ImGui::InputText("##array_start_input", draft.start.data(), draft.start.size(),
-                         ImGuiInputTextFlags_EnterReturnsTrue |
-                             ImGuiInputTextFlags_AutoSelectAll)) {
-        commit_start = true;
-    }
-    ImGui::SameLine();
-    if (ImGui::Button("跳转##array_jump")) commit_start = true;
-    if (commit_start) {
-        uint64_t start = 0;
-        std::string error;
-        if (!parse_decimal_field(draft.start, "起始记录", start, error)) {
-            draft.error = error;
-        } else {
-            viewer::ArrayViewState next = state;
-            next.record_start = start;
-            run_apply(next);
-        }
+    const auto nav = viewer::array_record_nav(space, state);
+    auto next = state;
+    if (draw_paging(nav, draft.start, next.record_start, next.page_size, draft.error) &&
+        apply(next, draft.error)) {
+        state = next;
+        draft.selected_record = 0;
     }
     if (!draft.error.empty()) {
         ImGui::PushStyleColor(ImGuiCol_Text, error_color());
@@ -320,8 +207,6 @@ void draw_array_record_controls(
         ImGui::PopTextWrapPos();
         ImGui::PopStyleColor();
     }
-    (void)app;
-    (void)session;
 }
 
 void sync_array_draft(app::App &app, const std::string &key,
@@ -395,16 +280,15 @@ void draw_array_dataset_view(app::App &app, doc::FileSession &session) {
     }
 
     if (info.space.space_class == core::SpaceClass::Simple && !info.space.is_scalar()) {
-        draw_array_record_controls(app, app.array_draft, session, info.space, state,
+        draw_array_record_controls(app.array_draft, info.space, state,
                                    apply_state);
     }
-    draw_section_header("Array 内容");
     const viewer::ArrayPlan &plan =
         session.dataset_view() ? session.dataset_view()->array_plan : view_ptr->array_plan;
     draw_plan_state(plan);
     if (plan.state == ReadState::Success && plan.read_allowed) {
         const auto &fresh = session.dataset_view();
-        const core::DataRead read = fresh ? fresh->array_read : view_ptr->array_read;
+        const core::DataRead &read = fresh ? fresh->array_read : view_ptr->array_read;
         const bool attempted = fresh ? fresh->array_read_attempted : view_ptr->array_read_attempted;
         const std::string read_error = fresh ? fresh->error : view_ptr->error;
         if (!read_error.empty()) {
@@ -457,10 +341,8 @@ void draw_array_attribute_content(app::App &app, doc::FileSession &session,
         draw_state_box("##array_attr_plan", viewer::read_state_label(plan.state).c_str(),
                        plan.note, read_state_color(plan.state));
         if (plan.state == ReadState::NeedsExplicit) {
-            if (ImGui::Button("读取内容（显式请求）##array_attr_explicit")) {
+            if (ImGui::Button("读取内容##array_attr_explicit")) {
                 dialog.explicit_granted = true;
-                dialog.explicit_attempted = true;
-                dialog.explicit_error.clear();
                 viewer::ArrayAttributeViewState state;
                 state.explicit_detail = true;
                 std::string error;

@@ -103,10 +103,13 @@ void draw_node(app::App &app, doc::FileSession &session, const std::string &path
     const bool is_current = session.location().path == path;
     const float avail = std::max(40.0f, ImGui::GetContentRegionAvail().x);
     const std::string fitted = fit_text_ellipsis(name, avail);
-    const std::string label = fitted + "##tree_label";
-    const bool clicked = ImGui::Selectable(label.c_str(), is_current,
+    const bool clicked = ImGui::Selectable("##tree_label", is_current,
                                            ImGuiSelectableFlags_AllowDoubleClick,
                                            ImVec2(avail, 0.0f));
+    ImVec2 text_pos = ImGui::GetItemRectMin();
+    text_pos.x += 5.0f;
+    text_pos.y += 2.0f;
+    ImGui::GetWindowDrawList()->AddText(text_pos, ImGui::GetColorU32(ImGuiCol_Text), fitted.c_str());
     if (ImGui::IsItemHovered()) {
         std::string tip = path + "\n" + tree_kind_description(kind, cycle, resolved, link_kind);
         if (!link_target.empty()) tip += "\n链接目标：" + link_target;
@@ -115,7 +118,7 @@ void draw_node(app::App &app, doc::FileSession &session, const std::string &path
         wrapped_tooltip(tip);
     }
     if (ImGui::BeginPopupContextItem("tree_ctx")) {
-        if (ImGui::MenuItem(kind == core::ObjectKind::Group ? "进入 Group" : "打开", nullptr,
+        if (ImGui::MenuItem(kind == core::ObjectKind::Group ? "进入组" : "打开", nullptr,
                             false, resolved && !cycle)) {
             navigate_from_tree(app, session, path, resolved, cycle, link_error);
         }
@@ -158,8 +161,8 @@ void draw_node(app::App &app, doc::FileSession &session, const std::string &path
                 session.toggle_tree_node(path); // expand => retry load
             }
         } else if (node_state->listing) {
-            const auto children =
-                doc::filter_and_sort_entries(*node_state->listing, "", doc::GroupSortMode::KindThenName);
+            const auto &children = node_state->children.get(
+                node_state->listing, "", doc::GroupSortMode::KindThenName);
             const size_t shown = std::min(children.size(), kMaxTreeChildren);
             for (size_t i = 0; i < shown; ++i) {
                 const core::ObjectEntry &entry = *children[i];
@@ -171,7 +174,7 @@ void draw_node(app::App &app, doc::FileSession &session, const std::string &path
                 const float child_indent = static_cast<float>(std::min(depth + 1, 24)) * 12.0f;
                 ImGui::SetCursorPosX(ImGui::GetCursorPosX() + child_indent);
                 text_muted("… 还有 " + viewer::format_count(children.size() - shown) +
-                           " 项，请在 Group 列表中查看");
+                           " 项，请在组列表中查看");
             }
         }
     }
@@ -183,9 +186,8 @@ void draw_node(app::App &app, doc::FileSession &session, const std::string &path
 } // namespace
 
 void draw_tree_panel(app::App &app, doc::FileSession &session) {
-    ImGui::TextColored(accent_color(), "导航树");
-    ImGui::SameLine();
-    text_muted("单击定位，箭头展开");
+    ImGui::TextColored(accent_color(), "文件结构");
+    wrapped_tooltip("单击名称打开，点击箭头展开或折叠。");
     ImGui::Separator();
     ImGui::Spacing();
     draw_node(app, session, "/", "/", core::ObjectKind::Group, true, false, core::LinkKind::Hard,

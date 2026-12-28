@@ -502,7 +502,7 @@ ObjectPreview make_array_preview(const core::TypeInfo &type, const core::SpaceIn
     if (read.scalar_space) {
         const std::string summary = format_array_summary(type, read.data, 0);
         const auto truncated =
-            utf8_truncate_codepoints(summary, std::max<size_t>(config.display.list_text_chars, 120));
+            utf8_truncate_codepoints(summary, config.display.list_text_chars);
         preview.text = truncated.text;
         const bool inline_complete =
             type.array_dims.size() == 1 && vpe <= kArrayCellInlineLimit;
@@ -534,7 +534,7 @@ ObjectPreview make_array_preview(const core::TypeInfo &type, const core::SpaceIn
     }
     if (rows > show_rows || !read.selection_is_full) joined += " …";
     const auto truncated = utf8_truncate_codepoints(
-        single_line_text(joined), std::max<size_t>(config.display.list_text_chars, 160));
+        single_line_text(joined), config.display.list_text_chars);
     preview.text = truncated.text;
     preview.has_full_value = false;
     preview.truncated = truncated.truncated || rows > show_rows || !read.selection_is_full ||

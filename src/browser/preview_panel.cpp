@@ -1,6 +1,7 @@
 #include "browser/preview_panel.hpp"
 
 #include "browser/attribute_ui.hpp"
+#include "browser/group_view.hpp"
 #include "browser/theme.hpp"
 #include "browser/value_views.hpp"
 #include "browser/widgets.hpp"
@@ -53,8 +54,9 @@ void draw_preview_panel(app::App &app, doc::FileSession &session) {
         if (location.kind == core::ObjectKind::Dataset && session.dataset_view()) {
             dataset_info = session.dataset_view()->info;
         }
-        if (location.kind == core::ObjectKind::NamedDatatype) {
+        if (location.kind == core::ObjectKind::NamedDatatype)
             named_type = session.current_description().named_type;
+        if (location.kind != core::ObjectKind::Group) {
             target_link_kind = session.current_description().incoming_link_kind;
             target_link_target = session.current_description().incoming_link_target;
         }
@@ -62,9 +64,16 @@ void draw_preview_panel(app::App &app, doc::FileSession &session) {
     if (preview.kind == viewer::PreviewKind::Pending) app.want_fast_frames = true;
 
     ImGui::PushID(("preview_panel|" + target_path).c_str());
-    ImGui::TextColored(accent_color(), "预览");
-    ImGui::SameLine();
-    text_muted(target_is_selected ? "所选对象" : "当前对象");
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextColored(accent_color(), target_is_selected ? "所选对象" : "当前对象");
+    if (selected) {
+        ImGui::SameLine();
+        if (ImGui::SmallButton("取消选择")) {
+            session.clear_selection();
+            ImGui::PopID();
+            return;
+        }
+    }
     ImGui::Separator();
     ImGui::Spacing();
 
@@ -76,9 +85,7 @@ void draw_preview_panel(app::App &app, doc::FileSession &session) {
     ImGui::PushTextWrapPos(0.0f);
     ImGui::TextUnformatted(target_name.c_str());
     ImGui::PopTextWrapPos();
-    ImGui::PushTextWrapPos(0.0f);
-    ImGui::TextColored(muted_color(), "%s", target_path.c_str());
-    ImGui::PopTextWrapPos();
+    wrapped_tooltip(target_path);
 
     if (!target_resolved || target_link_kind != core::LinkKind::Hard) {
         std::string link_line;
@@ -111,103 +118,65 @@ void draw_preview_panel(app::App &app, doc::FileSession &session) {
     }
 
     ImGui::Spacing();
-    // Preview value box.
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImGui::GetStyleColorVec4(ImGuiCol_FrameBg));
-    ImGui::BeginChild("##preview_box", ImVec2(0.0f, 0.0f),
-                      ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY);
-    text_muted("即时预览（有限读取）");
-    ImVec4 text_color = ImGui::GetStyleColorVec4(ImGuiCol_Text);
-    if (preview.is_error) {
-        text_color = error_color();
-    } else if (preview.kind == viewer::PreviewKind::Pending ||
-               preview.kind == viewer::PreviewKind::NeedsExplicit) {
-        text_color = muted_color();
-    } else if (preview.kind == viewer::PreviewKind::Blocked ||
-               preview.kind == viewer::PreviewKind::OverBudget ||
-               preview.kind == viewer::PreviewKind::Unsupported) {
-        text_color = warning_color();
-    } else if (preview.kind == viewer::PreviewKind::Group ||
-               preview.kind == viewer::PreviewKind::NamedType) {
-        text_color = muted_color();
-    }
-    ImGui::PushTextWrapPos(0.0f);
-    std::string shown = preview.text;
-    if (shown.empty()) shown = preview.detail.empty() ? "（无预览）" : preview.detail;
-    ImGui::TextColored(text_color, "%s", shown.c_str());
-    if (preview.truncated) {
-        ImGui::PushStyleColor(ImGuiCol_Text, warning_color());
-        ImGui::TextUnformatted("（预览已截断，仅显示有限内容）");
+    // Accessing a link's attributes also resolves the link. Never attempt
+    // this for broken, blocked or cyclic entries.
+    const bool accessible = target_resolved && !target_cycle;
+    if (accessible && target_kind == core::ObjectKind::Dataset) {
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImGui::GetStyleColorVec4(ImGuiCol_FrameBg));
+        ImGui::SetNextWindowSizeConstraints(ImVec2(0, 0), ImVec2(FLT_MAX, 164));
+        ImGui::BeginChild("##preview_box", ImVec2(0, 0),
+                          ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY);
+        const bool warning = preview.kind == viewer::PreviewKind::Blocked ||
+                             preview.kind == viewer::PreviewKind::OverBudget ||
+                             preview.kind == viewer::PreviewKind::Unsupported;
+        const std::string &shown = preview.text.empty() ? preview.detail : preview.text;
+        if (preview.is_error || warning)
+            ImGui::PushStyleColor(ImGuiCol_Text, preview.is_error ? error_color() : warning_color());
+        text_wrapped(shown.empty() ? "暂无预览" : shown);
+        if (preview.is_error || warning) ImGui::PopStyleColor();
+        if (preview.truncated) ImGui::TextColored(warning_color(), "部分预览");
+        if (!preview.detail.empty() && preview.detail != shown) {
+            if (preview.truncated || warning || preview.is_error) {
+                help_marker(preview.detail);
+            } else {
+                ImGui::PushStyleColor(ImGuiCol_Text, muted_color());
+                text_wrapped(preview.detail);
+                ImGui::PopStyleColor();
+            }
+        }
+        ImGui::EndChild();
         ImGui::PopStyleColor();
-    }
-    if (!preview.detail.empty() && preview.detail != shown) {
-        ImGui::TextColored(muted_color(), "%s", preview.detail.c_str());
-    }
-    ImGui::PopTextWrapPos();
-    ImGui::EndChild();
-    ImGui::PopStyleColor();
-
-    // Copy actions.
-    if (copy_button(app, "复制名称", target_name, "对象名称")) {
-    }
-    ImGui::SameLine();
-    if (copy_button(app, "复制路径", target_path, "HDF5 对象路径")) {
-    }
-    if (preview.has_full_value) {
-        ImGui::SameLine();
-        const bool truncated = preview.truncated;
-        const char *label = truncated ? "复制完整值" : "复制值";
-        if (ImGui::Button(label)) {
-            app.copy_text(preview.full_value, "完整值（" + target_path + "）");
-        }
-        wrapped_tooltip(truncated ? "复制未截断的完整值（预览显示已截断）"
-                                  : "复制完整精度 / 完整文本值");
-    } else if (preview.has_value_for_copy) {
-        ImGui::SameLine();
-        const char *label = preview.truncated ? "复制预览（已截断）" : "复制值";
-        if (ImGui::Button(label)) {
-            app.copy_text(preview.text,
-                          preview.truncated ? "截断的预览值（非完整内容）"
-                                            : "值（" + target_path + "）");
-        }
-        wrapped_tooltip(preview.truncated ? "当前读取预算下仅获得截断预览；不会声称已复制完整内容。"
-                                          : "复制当前预览值");
-    } else if ((preview.kind == viewer::PreviewKind::Scalar ||
-                preview.kind == viewer::PreviewKind::Text ||
-                preview.kind == viewer::PreviewKind::NumericArray ||
-                preview.kind == viewer::PreviewKind::StringArray) &&
-               !preview.text.empty()) {
-        ImGui::SameLine();
-        if (ImGui::Button("复制预览文本（可能截断）")) {
-            app.copy_text(preview.text, "预览文本（非完整数据）");
-        }
+    } else if (target_kind == core::ObjectKind::Group && accessible) {
+        text_muted(preview.detail);
     }
 
-    // Dataset metadata (collapsible) for selected/current datasets.
-    if (target_kind == core::ObjectKind::Dataset && dataset_info) {
+    const bool can_open = selected && accessible && target_kind != core::ObjectKind::Other;
+    bool open_requested = false;
+    if (can_open) {
+        open_requested = ImGui::Button(target_kind == core::ObjectKind::Group ? "进入组" : "打开");
+        ImGui::SameLine();
+    }
+    if (ImGui::Button("复制…")) ImGui::OpenPopup("##copy_object");
+    if (ImGui::BeginPopup("##copy_object")) {
+        if (ImGui::MenuItem("复制名称")) app.copy_text(target_name, "对象名称");
+        if (ImGui::MenuItem("复制路径")) app.copy_text(target_path, "对象路径");
+        if (preview.has_full_value && ImGui::MenuItem("复制完整值"))
+            app.copy_text(preview.full_value, "完整值");
+        else if (!preview.has_full_value && preview.has_value_for_copy &&
+                 ImGui::MenuItem(preview.truncated ? "复制预览（已截断）" : "复制预览"))
+            app.copy_text(preview.text, "预览值");
+        ImGui::EndPopup();
+    }
+    if (accessible && target_attrs) {
         ImGui::Spacing();
-        if (ImGui::CollapsingHeader("Dataset 元数据与存储")) {
-            std::vector<std::pair<std::string, std::string>> extra;
-            extra.emplace_back("对象路径", target_path);
-            extra.emplace_back("属性数量", viewer::format_count(target_attrs));
-            draw_dataset_metadata(*dataset_info, extra);
-        }
+        draw_attributes_section(app, session, target_path,
+                                "属性（" + viewer::format_count(target_attrs) + "）", true);
     }
-
-    // Attributes of the preview target; ownership is labelled explicitly.
-    ImGui::Spacing();
-    std::string owner_label;
-    if (target_is_selected)
-        owner_label = "所选对象属性";
-    else if (location.kind == core::ObjectKind::Group)
-        owner_label = "当前 Group 属性";
-    else if (location.kind == core::ObjectKind::Dataset)
-        owner_label = "当前 Dataset 属性";
-    else if (location.kind == core::ObjectKind::NamedDatatype)
-        owner_label = "当前命名类型属性";
-    else
-        owner_label = "对象属性";
-    draw_attributes_section(app, session, target_path, owner_label, true);
+    if (dataset_info && ImGui::CollapsingHeader("类型与存储")) {
+        draw_dataset_metadata(*dataset_info, {{"对象路径", target_path}});
+    }
     ImGui::PopID();
+    if (open_requested) activate_entry(app, session, *selected);
 }
 
 } // namespace h5b::browser

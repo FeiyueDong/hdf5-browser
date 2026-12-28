@@ -16,8 +16,6 @@
 #include <GLFW/glfw3.h>
 
 #include <algorithm>
-#include <cmath>
-#include <cstring>
 
 namespace h5b::browser {
 namespace {
@@ -68,15 +66,6 @@ void draw_menu_bar(App &app) {
         if (ImGui::MenuItem("快捷键与关于")) app.about_open_requested = true;
         ImGui::EndMenu();
     }
-    if (doc::FileSession *session = app.active_session()) {
-        const std::string right = "HDF5 Browser · " + session->display_name();
-        const float width = ImGui::CalcTextSize(right.c_str()).x;
-        const float x = ImGui::GetWindowWidth() - width - 16.0f;
-        if (x > ImGui::GetCursorPosX() + 20.0f) {
-            ImGui::SetCursorPosX(x);
-            ImGui::TextColored(muted_color(), "%s", right.c_str());
-        }
-    }
     ImGui::EndMainMenuBar();
 }
 
@@ -84,7 +73,7 @@ void draw_tab_bar(App &app) {
     const float frame_h = ImGui::GetFrameHeight();
     const float bar_h = frame_h + 14.0f;
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(6.0f, 5.0f));
-    ImGui::BeginChild("##tab_bar", ImVec2(0.0f, bar_h), ImGuiChildFlags_None,
+    ImGui::BeginChild("##tab_bar", ImVec2(0.0f, bar_h), ImGuiChildFlags_AlwaysUseWindowPadding,
                       ImGuiWindowFlags_HorizontalScrollbar);
     int close_index = -1;
     for (int i = 0; i < static_cast<int>(app.sessions.size()); ++i) {
@@ -159,12 +148,11 @@ void draw_path_segment(App &app, doc::FileSession &session, const std::string &l
     ImGui::SetCursorPosX(start_x + 5.0f);
     if (!clickable) ImGui::PushStyleColor(ImGuiCol_Text, muted_color());
     if (current) ImGui::PushStyleColor(ImGuiCol_Text, accent_color());
+    ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted(label.c_str());
     if (current) ImGui::PopStyleColor();
     if (!clickable) ImGui::PopStyleColor();
-    if (ImGui::IsItemHovered() && clickable) {
-        wrapped_tooltip("跳转到 " + path);
-    }
+    wrapped_tooltip(path);
     if (clicked) navigate_with_status(app, session, path);
     ImGui::PopID();
 }
@@ -219,7 +207,7 @@ void draw_path_bar(App &app, doc::FileSession &session, float width) {
         ImGui::SameLine(0.0f, 2.0f);
     };
 
-    if (total <= width || segments.size() <= 2) {
+    if (total <= width) {
         for (size_t i = 0; i < segments.size(); ++i) {
             if (i > 0) separator();
             draw_path_segment(app, session, segments[i].label, segments[i].path,
@@ -228,6 +216,16 @@ void draw_path_bar(App &app, doc::FileSession &session, float width) {
         return;
     }
 
+    // Keep the last segment visible even for a single very long name.
+    if (segments.size() == 2) {
+        const float available = width - ImGui::CalcTextSize("/").x - sep_w - 24.0f;
+        draw_path_segment(app, session, "/", "/", true, false);
+        separator();
+        const auto &last = segments.back();
+        draw_path_segment(app, session, fit_text_ellipsis(last.label, available), last.path,
+                          last.clickable, last.current);
+        return;
+    }
     // Collapse middle segments into an overflow menu.
     draw_path_segment(app, session, segments.front().label, segments.front().path,
                       segments.front().clickable, segments.front().current);
@@ -246,48 +244,14 @@ void draw_path_bar(App &app, doc::FileSession &session, float width) {
     }
     separator();
     const auto &last = segments.back();
-    draw_path_segment(app, session, last.label, last.path, last.clickable, last.current);
-}
-
-void draw_filter_bar(App &app, doc::FileSession &session, float width) {
-    const size_t buffer_size = 256;
-    if (app.filter_buffer_session_id != session.id() ||
-        app.filter_buffer_synced != session.filter() ||
-        app.filter_buffer.size() != buffer_size) {
-        app.filter_buffer.assign(buffer_size, '\0');
-        const std::string &filter = session.filter();
-        if (!filter.empty()) {
-            std::memcpy(app.filter_buffer.data(), filter.data(),
-                        std::min(filter.size(), buffer_size - 1));
-        }
-        app.filter_buffer_session_id = session.id();
-        app.filter_buffer_synced = session.filter();
-    }
-    const bool has_filter = !session.filter().empty();
-    const float clear_w = has_filter ? ImGui::GetFrameHeight() + 4.0f : 0.0f;
-    ImGui::SetNextItemWidth(std::max(60.0f, width - clear_w - ImGui::GetStyle().ItemSpacing.x));
-    if (ImGui::InputTextWithHint("##group_filter", "过滤当前 Group 名称…",
-                                 app.filter_buffer.data(), app.filter_buffer.size())) {
-        const std::string current(app.filter_buffer.c_str());
-        session.set_filter(current);
-        app.filter_buffer_synced = current;
-    }
-    if (ImGui::IsItemHovered()) {
-        wrapped_tooltip("仅按名称过滤当前 Group 的直接子项，不递归搜索整个文件。", 340.0f);
-    }
-    if (has_filter) {
-        if (ImGui::Button("×##clear_filter", ImVec2(clear_w, 0.0f))) {
-            session.set_filter({});
-            app.filter_buffer_synced = "##dirty";
-        }
-        if (ImGui::IsItemHovered()) wrapped_tooltip("清除过滤条件");
-    }
+    draw_path_segment(app, session, fit_text_ellipsis(last.label, width - 2 * sep_w - 65),
+                      last.path, last.clickable, last.current);
 }
 
 void draw_toolbar(App &app) {
     const float frame_h = ImGui::GetFrameHeight();
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 5.0f));
-    ImGui::BeginChild("##toolbar", ImVec2(0.0f, frame_h + 16.0f), ImGuiChildFlags_None,
+    ImGui::BeginChild("##toolbar", ImVec2(0.0f, frame_h + 14.0f), ImGuiChildFlags_AlwaysUseWindowPadding,
                       ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
     doc::FileSession *session = app.active_session();
     const bool has_session = session != nullptr;
@@ -327,7 +291,7 @@ void draw_toolbar(App &app) {
             std::string error;
             if (session->go_up(error)) {
                 app.clear_error();
-                app.set_status("返回上级 Group：" + session->location().path);
+                app.set_status("返回上级：" + session->location().path);
             } else if (!error.empty()) {
                 app.report_error(error);
             }
@@ -335,7 +299,7 @@ void draw_toolbar(App &app) {
     }
     ImGui::EndDisabled();
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-        wrapped_tooltip("返回上级 Group (Alt+↑)");
+        wrapped_tooltip("返回上级 (Alt+↑)");
     ImGui::SameLine();
 
     if (!has_session) {
@@ -370,10 +334,13 @@ void draw_toolbar(App &app) {
             app.cancel_path_edit();
         }
     } else {
-        const bool show_filter = session->location().kind == core::ObjectKind::Group;
-        const float filter_w = show_filter ? 250.0f : 0.0f;
-        const float path_w =
-            std::max(120.0f, ImGui::GetContentRegionAvail().x - (show_filter ? filter_w + 8.0f : 0.0f));
+        if (ImGui::Button("刷新")) app.refresh_current();
+        wrapped_tooltip("刷新当前位置 (F5)");
+        ImGui::SameLine();
+        const auto &style = ImGui::GetStyle();
+        const float action_w = ImGui::CalcTextSize("编辑路径导航预览").x +
+                               6 * style.FramePadding.x + 3 * style.ItemSpacing.x;
+        const float path_w = std::max(120.0f, ImGui::GetContentRegionAvail().x - action_w - 4);
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
         ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
         ImGui::BeginChild("##path_bar_area", ImVec2(path_w, frame_h + 4.0f),
@@ -381,16 +348,21 @@ void draw_toolbar(App &app) {
                           ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
         draw_path_bar(app, *session, path_w);
         ImGui::EndChild();
-        if (show_filter) {
-            ImGui::SameLine(0.0f, 8.0f);
-            ImGui::BeginChild("##filter_area", ImVec2(0.0f, frame_h + 4.0f),
-                              ImGuiChildFlags_None,
-                              ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
-            draw_filter_bar(app, *session, filter_w);
-            ImGui::EndChild();
-        }
         ImGui::PopStyleColor();
         ImGui::PopStyleVar();
+        ImGui::SameLine();
+        if (ImGui::Button("编辑路径")) app.start_path_edit();
+        wrapped_tooltip("输入绝对路径 (Ctrl+L)");
+        auto panel_toggle = [](const char *label, bool &visible) {
+            ImGui::SameLine();
+            if (visible) ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_HeaderActive));
+            const bool clicked = ImGui::Button(label);
+            if (visible) ImGui::PopStyleColor();
+            wrapped_tooltip(std::string(visible ? "隐藏" : "显示") + label + "面板");
+            if (clicked) visible = !visible;
+        };
+        panel_toggle("导航", app.show_tree);
+        panel_toggle("预览", app.show_preview);
     }
     ImGui::EndChild();
     ImGui::PopStyleVar();
@@ -408,11 +380,19 @@ void draw_error_banner(App &app) {
         app.clear_error();
     } else {
         ImGui::SameLine();
-        ImGui::TextColored(color, "错误 / 提示");
+        if (ImGui::SmallButton("详情")) ImGui::OpenPopup("##error_detail");
+        if (ImGui::BeginPopup("##error_detail")) {
+            ImGui::BeginChild("##error_text", ImVec2(540, 180));
+            text_wrapped(app.error_message);
+            ImGui::EndChild();
+            if (ImGui::Button("复制详情")) app.copy_text(app.error_message, "错误详情");
+            ImGui::EndPopup();
+        }
         ImGui::SameLine();
-        ImGui::PushTextWrapPos(0.0f);
-        ImGui::TextUnformatted(app.error_message.c_str());
-        ImGui::PopTextWrapPos();
+        ImGui::PushStyleColor(ImGuiCol_Text, color);
+        text_ellipsized(app.error_message.substr(0, app.error_message.find('\n')),
+                        ImGui::GetContentRegionAvail().x);
+        ImGui::PopStyleColor();
     }
     ImGui::EndChild();
     ImGui::PopStyleColor(2);
@@ -427,35 +407,21 @@ void draw_status_bar(App &app) {
                       ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
     badge("只读", success_color());
     ImGui::SameLine();
-    doc::FileSession *session = app.active_session();
-    if (session) {
-        std::string file_info = session->display_name();
-        if (session->file().file_size_known()) {
-            file_info += "（" + viewer::format_byte_size(session->file().file_size()) + "）";
-        }
-        ImGui::TextUnformatted(file_info.c_str());
-        ImGui::SameLine();
-        text_muted("|");
-        ImGui::SameLine();
-        ImGui::TextUnformatted(session->location().path.c_str());
-        if (!session->selection_path().empty()) {
-            ImGui::SameLine();
-            text_muted("|");
-            ImGui::SameLine();
-            ImGui::TextUnformatted(("已选: " + core::hdf5_basename(session->selection_path())).c_str());
-        }
-    } else {
-        text_muted("未打开文件");
-    }
+    const auto *session = app.active_session();
+    const float width = ImGui::GetContentRegionAvail().x;
+    const float left = width * 0.45f;
+    std::string file_info = session ? session->display_name() : "未打开文件";
+    if (session && session->file().file_size_known())
+        file_info += "  ·  " + viewer::format_byte_size(session->file().file_size());
+    text_ellipsized(file_info, left);
+    if (session) wrapped_tooltip(session->file_path());
     if (!app.status_message.empty()) {
-        const float right_edge = ImGui::GetWindowContentRegionMax().x;
-        const float text_w = ImGui::CalcTextSize(app.status_message.c_str()).x;
-        const float x = right_edge - text_w;
-        if (x > ImGui::GetCursorPosX() + 16.0f) {
-            ImGui::SameLine();
-            ImGui::SetCursorPosX(x);
-            text_muted(app.status_message);
-        }
+        const float w = std::min(width - left - 16, ImGui::CalcTextSize(app.status_message.c_str()).x);
+        ImGui::SameLine(ImGui::GetWindowContentRegionMax().x - w);
+        ImGui::PushStyleColor(ImGuiCol_Text, muted_color());
+        text_ellipsized(app.status_message, w);
+        ImGui::PopStyleColor();
+        wrapped_tooltip(app.status_message);
     }
     ImGui::EndChild();
     ImGui::PopStyleColor();
@@ -465,29 +431,26 @@ void draw_status_bar(App &app) {
 void draw_welcome(App &app, float height) {
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(24.0f, 18.0f));
     ImGui::BeginChild("##welcome", ImVec2(0.0f, height), ImGuiChildFlags_Borders);
-    const float avail_h = ImGui::GetContentRegionAvail().y;
-    if (avail_h > 260.0f) ImGui::SetCursorPosY(ImGui::GetCursorPosY() + std::min(70.0f, avail_h * 0.15f));
-    ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(), 40.0f));
-    ImGui::PushStyleColor(ImGuiCol_Text, accent_color());
+    const auto size = ImGui::GetContentRegionAvail();
+    auto center = [&](float w) { ImGui::SetCursorPosX((ImGui::GetWindowWidth() - w) * 0.5f); };
+    ImGui::SetCursorPosY(std::max(24.0f, size.y * 0.40f - 50.0f));
     ImGui::SetWindowFontScale(1.6f);
+    center(ImGui::CalcTextSize("HDF5 Browser").x);
     ImGui::TextUnformatted("HDF5 Browser");
     ImGui::SetWindowFontScale(1.0f);
-    ImGui::PopStyleColor();
-    ImGui::Spacing();
-    ImGui::PushTextWrapPos(760.0f);
-    ImGui::TextUnformatted("只读、轻量、跨平台的 HDF5 结构与数据浏览器。");
-    ImGui::Spacing();
-    ImGui::TextUnformatted("• 像文件管理器一样浏览 Group、Dataset、链接与属性");
-    ImGui::TextUnformatted("• 按真实数据类型、形状与规模展示标量、字符串、小数组与矩阵");
-    ImGui::TextUnformatted("• 打开文件不会扫描整个层级，也不会一次性读取大型数据");
-    ImGui::Spacing();
-    ImGui::TextColored(muted_color(), "按 Ctrl+O 选择 HDF5 文件，或将文件拖放到窗口；也可通过命令行参数传入文件路径。");
-    ImGui::PopTextWrapPos();
     ImGui::Spacing();
     ImGui::Spacing();
-    if (ImGui::Button("打开 HDF5 文件…", ImVec2(180.0f, ImGui::GetFrameHeight() + 8.0f))) {
-        app.open_file_dialog();
-    }
+    center(216);
+    ImGui::PushStyleColor(ImGuiCol_Button, accent_color());
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.16f, 0.48f, 0.82f, 1));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.09f, 0.33f, 0.62f, 1));
+    ImGui::PushStyleColor(ImGuiCol_Text, is_dark_theme() ? ImVec4(0.04f,0.09f,0.14f,1) : ImVec4(1,1,1,1));
+    if (ImGui::Button("打开文件…    Ctrl+O", ImVec2(216, 42))) app.open_file_dialog();
+    ImGui::PopStyleColor(4);
+    ImGui::Spacing();
+    const char *hint = "也可以将 HDF5 文件拖到这里";
+    center(ImGui::CalcTextSize(hint).x);
+    text_muted(hint);
     ImGui::EndChild();
     ImGui::PopStyleVar();
 }
@@ -521,10 +484,11 @@ void draw_about_dialog(App &app) {
         {"Ctrl+O", "打开文件"},
         {"Ctrl+W", "关闭当前标签"},
         {"Ctrl+Tab / Ctrl+Shift+Tab", "切换文件标签"},
-        {"Ctrl+L", "编辑地址栏 HDF5 绝对路径"},
+        {"Ctrl+L", "编辑路径"},
+        {"F5", "刷新当前位置"},
         {"Alt+← / Alt+→", "后退 / 前进"},
-        {"Alt+↑", "返回上级 Group"},
-        {"单击 / 双击对象", "选择并预览 / 进入 Group 或打开 Dataset"},
+        {"Alt+↑", "返回上级"},
+        {"单击 / 双击对象", "选择并预览 / 打开对象"},
     };
     if (ImGui::BeginTable("##shortcut_table", 2,
                           ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg |
@@ -541,7 +505,7 @@ void draw_about_dialog(App &app) {
         ImGui::EndTable();
     }
     ImGui::Spacing();
-    if (ImGui::Button("关闭")) {
+    if (ImGui::Button("关闭") || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
         keep_open = false;
         ImGui::CloseCurrentPopup();
     }
@@ -554,30 +518,19 @@ void draw_about_dialog(App &app) {
 void draw_workspace(App &app, doc::FileSession &session, float height) {
     ImGui::PushID(session.id());
     const ImVec2 avail = ImGui::GetContentRegionAvail();
-    const float full_w = std::max(320.0f, avail.x);
+    const float full_w = std::max(1.0f, avail.x);
     const float splitter_w = 5.0f;
     const bool show_tree = app.show_tree;
     const bool show_preview = app.show_preview;
-    float left = show_tree ? std::clamp(app.left_width, 160.0f, std::min(480.0f, full_w * 0.35f)) : 0.0f;
-    float right =
-        show_preview ? std::clamp(app.right_width, 240.0f, std::min(600.0f, full_w * 0.45f)) : 0.0f;
-    const float splitters = (show_tree ? splitter_w : 0.0f) + (show_preview ? splitter_w : 0.0f);
-    float center = full_w - left - right - splitters;
-    if (center < 360.0f) {
-        float deficit = 360.0f - center;
-        if (show_preview) {
-            const float take = std::min(deficit, std::max(0.0f, right - 220.0f));
-            right -= take;
-            deficit -= take;
-        }
-        if (deficit > 0.0f && show_tree) {
-            const float take = std::min(deficit, std::max(0.0f, left - 140.0f));
-            left -= take;
-            deficit -= take;
-        }
-        center = full_w - left - right - splitters;
-    }
-    center = std::max(200.0f, center);
+    const float min_left = show_tree ? 150.0f : 0;
+    const float min_right = show_preview ? 230.0f : 0;
+    const float splitters = (show_tree + show_preview) * splitter_w;
+    const float sides = std::max(min_left + min_right, full_w - splitters - 450.0f);
+    const float max_left = std::min(480.0f, sides - min_right);
+    const float left = show_tree ? std::clamp(app.left_width, min_left, max_left) : 0;
+    const float max_right = std::min(600.0f, sides - left);
+    const float right = show_preview ? std::clamp(app.right_width, min_right, max_right) : 0;
+    const float center = std::max(1.0f, full_w - left - right - splitters);
 
     auto draw_splitter = [&](const char *id, bool invert) {
         ImGui::InvisibleButton(id, ImVec2(splitter_w, height));
@@ -587,9 +540,9 @@ void draw_workspace(App &app, doc::FileSession &session, float height) {
         if (active) {
             const float delta = ImGui::GetIO().MouseDelta.x;
             if (invert)
-                app.right_width -= delta;
+                app.right_width = std::clamp(right - delta, min_right, max_right);
             else
-                app.left_width += delta;
+                app.left_width = std::clamp(left + delta, min_left, max_left);
         }
         const ImVec2 mn = ImGui::GetItemRectMin();
         const ImVec2 mx = ImGui::GetItemRectMax();
@@ -658,11 +611,16 @@ void draw_main_ui(App &app) {
                      ImGuiWindowFlags_NoNavFocus);
     ImGui::PopStyleVar(3);
 
-    draw_tab_bar(app);
-    draw_toolbar(app);
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8, 3));
+    if (app.active_session()) draw_tab_bar(app);
+    if (auto *session = app.active_session()) {
+        session->begin_ui_frame();
+        draw_toolbar(app);
+    }
+    ImGui::PopStyleVar();
     draw_error_banner(app);
 
-    const float status_h = ImGui::GetFrameHeight() + 12.0f;
+    const float status_h = ImGui::GetFrameHeight() + 10.0f + ImGui::GetStyle().ItemSpacing.y;
     const float content_h = std::max(120.0f, ImGui::GetContentRegionAvail().y - status_h);
     doc::FileSession *session = app.active_session();
     if (!session) {
