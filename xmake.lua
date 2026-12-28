@@ -23,8 +23,9 @@ option("build_tests")
     set_description("Build core / document / verification tests (hdf5_browser_tests)")
 option_end()
 
--- HDF5 C library: use the system installation detected by xmake/pkg-config.
-add_requires("hdf5", {system = true})
+-- HDF5 C library: use the xmake-managed package built with the active toolchain.
+-- Do not use the MSYS2 system package here: mixing MinGW headers/libraries with MSVC breaks the build.
+add_requires("hdf5")
 
 if has_config("build_gui") then
     includes("xmake/packages/n/nfd.lua")
